@@ -169,7 +169,7 @@ class Match:
                  home=self.home, away=self.away,
                  kickoff_utc=self.kickoff.isoformat(),
                  kickoff_local=self.kickoff.astimezone(tz).isoformat(),
-                 odds=[o.as_dict() for o in self.odds])
+                 prices_expected=self.prices_expected, odds=[o.as_dict() for o in self.odds])
         if self.score is not None:
             d.update(score=self.score, half_time=self.half_time, period=self.period,
                      minute=self.minute, red_cards=self.red_cards)

@@ -21,7 +21,7 @@ python3 football.py fixtures --hours 6             # only those kicking off in t
 python3 football.py live                           # live: minute, score, half-time, red cards, 1X2
 python3 football.py odds 777091545 --subgames      # every price of one match, plus halves, corners, ...
 python3 football.py results --date 2026-12-21      # 90-minute, half-time and corner scores, ET/penalties, cancellations
-python3 football.py collect --full                 # save every match and every price to football.db
+python3 football.py collect --full                 # save every match with all its prices (+ halves, corners)
 python3 football.py settle                         # fetch results, settle every saved price
 ```
 
@@ -53,15 +53,24 @@ three below, which a person must settle. With `--json` it also gives the return 
 
 `settle --recheck` also re-fetches results settled in the last 3 days and re-settles any that Melbet has changed since.
 
+Real output from 2026-12-22, for in-play prices saved with `collect --live --full` (`…` marks shortened lists):
 ```
-781557732  Chelsea 0:2 Aston Villa (HT 0:2, corners 8:0)  |  England. Premier League
-    match             won         1X2 2 @ 5.2, Handicap Away -1.5 @ 9, Asian handicap Away -1.75 @ 7.3, ...
-    match             void        Handicap Away -2 @ 7
-    match             half-lost   Total Over 2.25 @ 1.7
-    match             lost        1X2 1 @ 1.62, 1X2 X @ 4.1, Total Over 2.5 @ 1.8, Both teams to score Yes @ 1.75
-    corners           won         1X2 1 @ 1.45, Total Over 9.5 @ 1.9, ...
-    players' stats    unsupported G...
+781662104  Fasil Kenema (Women) 1:1 Addis Ababa Ketema (Women) (HT 1:1, corners 1:3)  |  Ethiopia. Higher League. Women
+    corners           won         Home total Under 1.5 @ 1.675, Total Under 4.5 @ 2.92, Away total Over 2.5 @ 1.08, …
+    corners           void        Away total Over 3 @ 1.175, Away total Under 3 @ 3.58
+    corners           lost        Home total Over 1.5 @ 2.04, Total Over 4.5 @ 1.3, Away total Over 3.5 @ 1.712, …
+    corners           unsupported G87 T739 (5) @ 2.14, G88 T749 (2) @ 6.47, …
+    corners 2nd half  won         Home total Under 0.5 @ 1.675, Total Under 1.5 @ 2.92, Away total Over 0.5 @ 1.08, …
+    match             won         1X2 X @ 2.104, Double chance 1X @ 1.575, Total Under 2.5 @ 2.66, Correct score 1:1 @ 2.66, …
+    match             half-won    Asian handicap Home +0.25 @ 2.055
+    match             void        Handicap Home +0 @ 3.57, Handicap Away +0 @ 1.265
+    match             half-lost   Asian handicap Away -0.25 @ 1.715
+    match             lost        1X2 1 @ 6.48, 1X2 2 @ 2.216, Total Over 2.5 @ 1.44, Asian total Over 2.75 @ 1.63, …
+    match             unsupported G20 T388 (3) @ 4.7, G27 T424 (1) @ 1.625, …
 ```
+The result was `1:1 (1:1,0:0)` with corners `1:3 (1:2,0:1)`. Four in-play matches were saved that way and settled:
+216 prices in verified markets (match, 2nd half, corners, corners 2nd half), and 298 left `unsupported`. All 216
+outcomes agreed with a separate, simpler implementation of the rules, and the printed outcomes were checked by hand.
 
 ### Every match, nothing left out
 
@@ -77,7 +86,7 @@ After `fixtures`, `live` and `collect` a coverage line on stderr compares the ga
 per-league counts (`GC`). Those counts lag behind games being added or kicking off, so a few leagues usually differ
 by a game or two. The tool always reports the games themselves, never the counts.
 
-A full pre-match scan on 2026-12-22 found **1,812 matches in 175 leagues** in 4.5 minutes; `live` had 67 matches in
+A full pre-match scan on 2026-12-22 found **1,812 matches in 175 leagues** in 4 minutes 21 seconds; `live` had 67 matches in
 40 leagues and took 33 seconds. Neither hit Melbet's rate limit (see "Rules the API enforces").
 
 ### Prices are exactly what the site shows

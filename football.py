@@ -184,7 +184,7 @@ def cmd_odds(api, args):
             sub = api.game(sg["id"], live=live, expected=sg["prices"])
             parts.append((sg, sub[0].odds if sub else []))
     if args.json:
-        return dump(dict(m.as_dict(args.tz), prices_expected=m.prices_expected,
+        return dump(dict(m.as_dict(args.tz),
                          sub_games=[dict(sg, odds=[o.as_dict() for o in odds]) for sg, odds in parts]
                          or subs))
     print(f"{m.home} v {m.away}  |  {when(m.kickoff, args.tz)} {datetime.now(args.tz).tzname()}  |  {m.league}")
@@ -195,7 +195,8 @@ def cmd_odds(api, args):
           f"{settleable} in verified markets")
     print_markets(m.odds)
     for sg, odds in parts:
-        print(f"\n[{sg['scope']}] sub-game {sg['id']}: {len(odds)} prices")
+        note = "" if sg["scope"] in melbet.SCOPES.values() else " (this sub-game is never settled automatically)"
+        print(f"\n[{sg['scope']}] sub-game {sg['id']}: {len(odds)} prices{note}")
         print_markets(odds)
     if subs and not parts:
         print("Sub-games (add --subgames to list them): "
