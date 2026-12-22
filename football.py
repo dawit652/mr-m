@@ -232,7 +232,8 @@ CREATE TABLE IF NOT EXISTS matches (
   id INTEGER PRIMARY KEY, league_id INTEGER, league TEXT, home TEXT, away TEXT,
   kickoff INTEGER,                    -- unix seconds, UTC
   status TEXT DEFAULT 'pending',      -- pending | finished | canceled | check
-  score TEXT, full_time TEXT, half_time TEXT, corners TEXT, note TEXT, settled_at INTEGER);
+  score TEXT, full_time TEXT, half_time TEXT, corners TEXT, note TEXT, settled_at INTEGER,
+  result_id INTEGER);                 -- the result's id: usually the same, but a live match can get a new one
 CREATE TABLE IF NOT EXISTS odds (
   match_id INTEGER, scope TEXT,       -- match | 1st half | 2nd half | corners | ...
   grp INTEGER, type INTEGER, line REAL, price REAL, price_text TEXT,
@@ -248,6 +249,8 @@ def db_open(path):
     if cols and "scope" not in cols:
         sys.exit(f"{path} was made by an older version of this tool: move it away or use --db")
     db.executescript(SCHEMA)
+    if "result_id" not in {r[1] for r in db.execute("PRAGMA table_info(matches)")}:
+        db.execute("ALTER TABLE matches ADD COLUMN result_id INTEGER")
     return db
 
 
@@ -317,14 +320,24 @@ def cmd_settle(api, args):
     db, now = db_open(args.db), int(time.time())
     # pending matches; and, from the last 3 days, those still missing data (a corner count
     # can come after the score) or, with --recheck, every settled one
-    rows = db.execute("""SELECT id, league_id, kickoff, status, score, note, corners FROM matches m
+    rows = db.execute("""SELECT id, league_id, kickoff, status, score, note, corners, home, away FROM matches m
                          WHERE kickoff < ? AND (status='pending' OR (kickoff > ? AND (? OR EXISTS (
                            SELECT 1 FROM odds WHERE match_id=m.id AND outcome='no-data'))))""",
                       (now - args.after * 60, now - 3 * melbet.DAY, int(args.recheck))).fetchall()
     results = fetch_results(api, [r[:3] for r in rows])
+    # A live match can be given a new id while its result keeps the old one: fall back to
+    # the one result with the same league, kickoff and teams.
+    by_key = {}
+    for r in results.values():
+        by_key.setdefault((r.league_id, int(r.kickoff.timestamp()), r.home, r.away), []).append(r)
+    found = {}
+    for mid, lid, ko, *_, home, away in rows:
+        same = by_key.get((lid, ko, home, away), [])
+        if mid in results or len(same) == 1:
+            found[mid] = results.get(mid) or same[0]
     report, corrected = [], []
-    for mid, _, _, old_status, old_score, old_note, old_corners in rows:
-        r = results.get(mid)
+    for mid, _, _, old_status, old_score, old_note, old_corners, _, _ in rows:
+        r = found.get(mid)
         if not r:
             continue
         corners = pair(r.score_for("corners")) or None
@@ -336,9 +349,9 @@ def cmd_settle(api, args):
                              .replace("  ", " "))
         status = "canceled" if r.canceled else "check" if r.status else "finished"
         db.execute("""UPDATE matches SET status=?, score=?, full_time=?, half_time=?, corners=?, note=?,
-                      settled_at=? WHERE id=?""",
+                      settled_at=?, result_id=? WHERE id=?""",
                    (status, r.score, pair(r.full_time) or None, pair(r.half_time) or None,
-                    corners, r.status or None, now, mid))
+                    corners, r.status or None, now, r.id, mid))
         prices = []
         for scope, grp, typ, line, price, text, market, pick in db.execute(
                 "SELECT scope, grp, type, line, price, price_text, market, pick FROM odds WHERE match_id=?",
@@ -348,19 +361,20 @@ def cmd_settle(api, args):
                        (out, mid, scope, grp, typ, line))
             prices.append(dict(scope=scope, market=market, pick=pick, price=price, price_text=text,
                                outcome=out, returns_per_unit=payout(out, price)))
-        report.append((r, prices))
+        report.append((mid, r, prices))
     db.commit()
     pending = [row for row in rows if row[3] == "pending"]
-    waiting = sum(row[0] not in results for row in pending)
-    stale = sum(row[0] not in results and row[2] < now - 2 * melbet.DAY for row in pending)
+    waiting = sum(row[0] not in found for row in pending)
+    stale = sum(row[0] not in found and row[2] < now - 2 * melbet.DAY for row in pending)
     if args.json:
-        return dump([dict(r.as_dict(args.tz), prices=s) for r, s in report])
-    for r, prices in report:
+        return dump([dict(r.as_dict(args.tz), match_id=mid, prices=s) for mid, r, s in report])
+    for mid, r, prices in report:
         extra = [f"HT {pair(r.half_time)}"] if r.half_time else []
         if r.score_for("corners"):
             extra.append(f"corners {pair(r.score_for('corners'))}")
         head = f"{r.home} {pair(r.full_time)} {r.away}" + (f" ({', '.join(extra)})" if extra else "")
-        print(f"{r.id}  {head}  |  {r.league}" + (f"  |  {r.status}" if r.status else ""))
+        print(f"{mid}  {head}  |  {r.league}" + (f"  |  {r.status}" if r.status else "")
+              + (f"  |  result id {r.id}" if r.id != mid else ""))
         for scope in dict.fromkeys(x["scope"] for x in prices):
             for outcome in ("won", "half-won", "void", "half-lost", "lost", "check", "no-data", "unsupported"):
                 picks = [f"{x['market']} {x['pick']} @ {x['price_text'] or x['price']}"

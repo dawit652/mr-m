@@ -70,9 +70,10 @@ Real output from 2026-12-22, for in-play prices saved with `collect --live --ful
     match             lost        1X2 1 @ 6.48, 1X2 2 @ 2.216, Total Over 2.5 @ 1.44, Asian total Over 2.75 @ 1.63, …
     match             unsupported G20 T388 (3) @ 4.7, G27 T424 (1) @ 1.625, …
 ```
-The result was `1:1 (1:1,0:0)` with corners `1:3 (1:2,0:1)`. Four in-play matches were saved that way and settled:
-216 prices in verified markets (match, 2nd half, corners, corners 2nd half), and 298 left `unsupported`. All 216
-outcomes agreed with a separate, simpler implementation of the rules, and the printed outcomes were checked by hand.
+The result was `1:1 (1:1,0:0)` with corners `1:3 (1:2,0:1)`. Eight in-play matches in six leagues were saved that
+way and settled: 715 prices in verified markets (match, 2nd half, corners, corners 2nd half), and 2,234 left
+`unsupported`. All 715 outcomes agreed with a separate, simpler implementation of the rules, and the printed outcomes
+were also checked by hand.
 
 ### Every match, nothing left out
 
@@ -176,9 +177,11 @@ From the DevTools capture. These need `country=213` too, which the capture doesn
 
 ## Data
 
-**IDs are shared.** A match's `I` in the pre-match and live feeds is its `id` in the results, and the league id
-`LI` is the results' `champId`. 14 games saved from the live feed turned up in the results under the same id,
-teams and kickoff (`S` = `dateStart`), and in 20 of 20 checks `LI` equalled `champId`.
+**IDs are usually shared.** A match's `I` in the feeds is normally its `id` in the results, and the league id `LI` is
+the results' `champId` (20 of 20 checks). But a live match can be given a new id while its result keeps the old
+one. On 2026-12-22 two of three Indonesian Super League matches did that: Dewa United v Bali United was 781667188
+live and 781667062 in the results. `settle` therefore falls back to the single result with the same league,
+kickoff (`S` = `dateStart`) and team names, and records the id it used in `matches.result_id`.
 
 ### Match (Get1x2_VZip / GetGameZip)
 
