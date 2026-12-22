@@ -68,7 +68,8 @@ with macOS), open the run on the *Actions* tab and choose *Re-run failed jobs*.
 ### What `run` does
 
 `run` keeps the database current until it is stopped:
-- every 15 minutes it collects every upcoming match and its main prices (`--collect-every`, `--hours`);
+- every 15 minutes it collects every upcoming match with its main prices and its handicap and total lines
+  (`--collect-every`, `--hours`);
 - every 15 minutes it settles what has finished (`--settle-every`);
 - once a day it rechecks the last 3 days of results, and with `--keep-days N` it forgets matches older than N days,
   so that the database stops growing.
@@ -82,13 +83,13 @@ It spends requests where they matter:
   old. A league's full listing (see "Every match, nothing left out") can only add games when the list is cut at 50 or
   has fewer games than Melbet counts, so in between, `run` fetches it only then. Every league's listing is still
   fetched once an hour. On 2026-12-22 that left out 171 of 182 listings and missed no game. On the whole feed, a
-  thorough round took 261 seconds and 661 requests (1,787 matches, 58,941 prices); the quick round after it took
-  80 seconds and 195 requests, and saw every one of those matches plus 20 added since.
+  thorough round took 266 seconds and 677 requests (1,858 matches, 81,870 prices), and the quick round after it
+  84 seconds and 202 requests. It didn't list 15 of those matches: Melbet itself had taken them down by then.
 - Games only in a listing (past a list's 50) get their prices one by one, and with `--full` every match gets every
   market, as often as its kickoff needs: within 3 hours of kickoff every round, within 24 hours hourly, later every
-  4 hours. A round spends at most 60% of the collect interval on these, soonest kickoff first, and leaves the rest
-  for the next rounds. In 60 seconds a round fetched every market of 67 matches; every market of the 26 Premier
-  League matches (40,930 prices) took 43 seconds.
+  4 hours. With `--full`, a round spends at most 60% of the collect interval on fetching every market, soonest
+  kickoff first, and leaves the rest for the next rounds. In 60 seconds a round fetched every market of 67 matches;
+  every market of the 26 Premier League matches (40,795 prices) took 43 seconds.
 - A result is looked up at every settle for 6 hours after kickoff, then hourly until 2 days after, then every
   6 hours. A match still without a result 14 days after kickoff gets the status `no-result`, and its prices stay
   unsettled: nothing is settled on a guess.
@@ -111,32 +112,37 @@ The PC or server must be able to reach Melbet (`melbet-0905.com` or one of its m
   are remembered across restarts. `melbet.org` could not be reached from the test machine, so it is untested as an
   API mirror.
 - **Retries.** Network errors, server errors and pages that aren't JSON (a maintenance or block page) are retried
-  with growing waits, about 4 minutes per mirror. Melbet's rate limit makes it wait, then go more slowly, and speed
-  up again later. A league or match that keeps failing is skipped for that round and fetched again in the next,
-  without holding up the others. After 3 failing leagues in a row, the round stops early, because then Melbet itself
-  isn't answering. Every problem is reported, and `fixtures`, `live`, `results`, `collect` and `settle` then exit
-  with 1.
-- **The database** is SQLite in WAL mode: other commands can read it while `run` writes, and a crash or power cut
-  loses at most the last write. Matches are saved and settled one by one, so an interruption keeps what was done. A
-  database that has become corrupt is moved aside (`football.db.corrupt-<time>`, for `sqlite3 .recover`), and a new
-  one is started.
+  with growing waits, for about 5 minutes in all with the two mirrors. Melbet's rate limit makes it wait, then go
+  more slowly, and speed up again later. A league or match that keeps failing is skipped for that round and fetched
+  again in the next, without holding up the others. After 3 failing leagues in a row, the round stops early, because
+  then Melbet itself isn't answering. Every problem is reported, and `fixtures`, `live`, `results`, `collect` and
+  `settle` then exit with 1.
+- **The database** is SQLite in WAL mode: other commands can read it while `run` writes. A crash loses nothing that
+  was already written, and a power cut can undo the last few writes; neither damages the file. Matches are saved in
+  small batches and settled one by one, so an interruption keeps what was done. If the file is corrupt all the same
+  (a failing disk), it is moved aside as `football.db.corrupt-<time>`, for `sqlite3 .recover`, and `run` carries on at
+  once with a new one.
+- **Matches Melbet takes down** before kickoff are marked (`withdrawn_at`) and no longer count as upcoming. Often
+  they are listed again at once under a new id: 11 matches in five minutes, on 2026-12-22. The saved prices of the old
+  copy are kept, and settled from the same match's result.
 - **Stopping** with Ctrl+C, `docker stop` or `systemctl stop` finishes the current write and exits cleanly. If the
   supervisor is killed outright, the worker notices and stops too.
 
-`status` shows how it is doing (real output from `run --full --league 'England. Premier League$'`):
+`status` shows how it is doing (output of a test run, `run --full --league 'England. Premier League$'`; only the
+path is changed):
 ```
-database  /home/me/melbet/football.db, 4.2 MB, 40930 prices
-worker    alive 14 s ago; pid 1482, version 1.1.0, started 74 s ago
-collect   ok; last success 31 s ago (took 43 s): saved 26 matches and 40930 prices, every market of 26
-settle    ok; last success 31 s ago (took 0 s): settled 0 matches, 0 waiting for a result
+database  /home/me/melbet/football.db, 4.2 MB, 40795 prices
+worker    alive 10 s ago; pid 1617, version 1.1.0, started 70 s ago
+collect   ok; last success 27 s ago (took 43 s): saved 26 matches and 40795 prices, every market of 26
+settle    ok; last success 27 s ago (took 0 s): settled 0 matches, 0 waiting for a result
 matches   26 upcoming, 0 waiting for a result, 0 finished, 0 canceled, 0 to check by hand, 0 without a result
 ```
 `status --check 90` exits with 1 unless the worker is alive and both collect and settle have succeeded in the last
 90 minutes (keep it above `--collect-every`). The Docker image uses it as its health check.
 
-Each of these was tried on the real feed: crashing the worker with `kill -9`, killing the supervisor, a mirror
-that refuses connections, one that answers with an HTML page, one that trickles bytes forever, and stopping with
-SIGTERM, also in the built executable.
+Each of these was tried: crashing the worker with `kill -9`, killing the supervisor, and stopping with SIGTERM (also
+in the built Linux executable); starting on a corrupt database; and going past broken mirrors to the real feed, with
+local servers that refused connections, answered with an HTML page, or trickled bytes forever.
 
 ## Usage
 
@@ -179,7 +185,7 @@ three below, which a person must settle. With `--json` it also gives the return 
 - `no-data`: the result doesn't publish that scope, e.g. no corner count.
 - `check`: the result has an unusual status that isn't a cancellation.
 
-Results only ever list finished matches, so nothing is settled on a partial score. On 2026-12-22 none of 111
+Nothing is settled on a partial score, because the results list only finished matches. On 2026-12-22 none of 111
 in-play matches in 42 leagues appeared in the results under its id, while matches that had just finished did, with
 their final score. (A live match can get a new id. A result under another id is used only when it is the single
 result with the same league, kickoff and teams.)
@@ -212,7 +218,8 @@ were also checked by hand.
 
 The match list endpoint returns **at most 50 games** per request, so the tool asks league by league, and for each
 league it combines two sources:
-1. the price list (`Get1x2_VZip`), which has the main prices but stops at 50 games;
+1. the price list (`Get1x2_VZip`), which has the main prices and the other handicap and total lines, but stops at
+   50 games;
 2. the full listing (`GetChampZip`), which has every game but no prices.
 
 Games only in the listing get their prices one by one (`GetGameZip`). Both sources are needed: the biggest league had
@@ -233,7 +240,13 @@ A full pre-match scan on 2026-12-22 found **1,812 matches in 175 leagues** in 4 
 - `odds` and `collect --full` get every price of a match. The site's own `countevents=250` cut an EPL match to 256 of
   its 1,192 prices, so the tool asks for the feed's own price count `EC` plus 50, and asks again if a response is
   still cut short. For 20 La Liga matches the prices saved equalled `EC` minus the suspended ones, every time.
-- In the list feed, 20 of 20 prices matched the same match's full market list.
+- In the list feed, 352 of 352 prices of 12 matches equalled the same match's full market list.
+- What is saved was compared with Melbet's raw feed, read by separate code. All 4,898 list prices of 149 matches in
+  15 leagues were equal, and so were all 2,691 prices of 6 matches saved with `--full`. Over the whole feed, all
+  1,861 upcoming matches in both had the same kickoff and teams. Melbet had added 1 more since, and the database had
+  2 more: second copies that Melbet's price list itself carries, under another id.
+- The `odds` table keeps every price that was seen, because `settle` needs them. For the prices still on offer when
+  each match was last looked at, read the `current_odds` view instead: Melbet withdraws prices all the time.
 
 ### Real football only, with --real-only
 
@@ -325,6 +338,7 @@ kickoff (`S` = `dateStart`) and team names, and records the id it used in `match
 | `LI`, `L` | league id, league name |
 | `O1`, `O2` | home and away team |
 | `E` | main odds: `{G, T, C, CV, P}` = market group, outcome type, **price**, price as displayed, line. `B: true` = suspended |
+| `AE` | list feeds only: the other handicap and total lines, `[{G, ME: [{G, T, C, CV, P}, …]}]`; repeats some of `E` |
 | `EC` | how many prices Melbet has for the match (suspended ones included) |
 | `GE` | GetGameZip: every market, `[{G, E: [[{T, C, CV, P}, …], …]}]` |
 | `SG` | GetGameZip: sub-games (1st half, 2nd half, corners, …), `TG` = stat, `PN` = period. Pre-match: fetch by `CI`; live: by `I` |

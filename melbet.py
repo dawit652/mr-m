@@ -144,6 +144,17 @@ def _odds(entries, group=None):
     return out
 
 
+def _more_lines(g):
+    """The other handicap and total lines of a game in a list: the feed sends them apart from
+    the main prices (E), in AE, and repeats some main ones there."""
+    try:
+        main = {(e.get("G"), e.get("T"), e.get("P") or 0.0) for e in g.get("E") or []}
+        return [o for block in g.get("AE") or [] for o in _odds(block.get("ME"), block.get("G"))
+                if (o.group, o.type, o.line or 0.0) not in main]
+    except BAD_DATA:
+        return []             # never lose the match, or its main prices, over these
+
+
 @dataclass
 class Match:
     id: int
@@ -166,7 +177,7 @@ class Match:
         m = cls(id=g["I"], league=g.get("L") or g.get("LE", ""), league_id=g.get("LI"),
                 home=g.get("O1", ""), away=g.get("O2", ""),
                 kickoff=datetime.fromtimestamp(g["S"], timezone.utc),
-                odds=_odds(g.get("E", [])), prices_expected=g.get("EC"))
+                odds=_odds(g.get("E", [])) + _more_lines(g), prices_expected=g.get("EC"))
         sc = g.get("SC")
         if sc is not None:
             fs = sc.get("FS") or {}

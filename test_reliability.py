@@ -147,6 +147,24 @@ class Requests(Offline):
         self.assertEqual([o.type for o in odds], [1, 3])
 
 
+class ListPrices(unittest.TestCase):
+    GAME = dict(I=5, L="League", LI=1, O1="H", O2="A", S=NOW + 3600,
+                E=[dict(G=1, T=1, C=1.9), dict(G=17, T=9, P=2.5, C=1.85), dict(G=2, T=7, P=0.5, C=2.2, B=True)])
+
+    def lines(self, **extra):
+        return [(o.group, o.type, o.line or 0, o.price) for o in melbet.Match.from_feed(dict(self.GAME, **extra)).odds]
+
+    def test_the_other_handicap_and_total_lines_are_read_too(self):
+        ae = [dict(G=17, ME=[dict(G=17, T=9, P=2.5, C=1.85), dict(G=17, T=9, P=3.5, C=3.1)]),
+              dict(G=2, ME=[dict(G=2, T=7, P=0.5, C=2.2), dict(G=2, T=7, P=1, C=1.4), dict(G=2, T=8, P=1, C=9, B=True)])]
+        self.assertEqual(self.lines(AE=ae), [(1, 1, 0, 1.9), (17, 9, 2.5, 1.85),       # main prices, once each
+                                             (17, 9, 3.5, 3.1), (2, 7, 1, 1.4)])       # none that is suspended
+
+    def test_unreadable_extra_lines_do_not_cost_the_match(self):
+        for junk in (7, "x", [None], ["x"], [dict(ME=5)], [dict(ME=[None, "x", dict(T=1)])]):
+            self.assertEqual(self.lines(AE=junk), [(1, 1, 0, 1.9), (17, 9, 2.5, 1.85)], junk)
+
+
 class Leagues(Offline):
     def setUp(self):
         self.api = self.client([])
@@ -244,11 +262,39 @@ class Database(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT id, status FROM matches").fetchall(), [(1, "pending")])
 
 
+class Corruption(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir, self.path, self.logs = d.name, os.path.join(d.name, "t.db"), []
+        with open(self.path, "wb") as f:
+            f.write(b"not a database " * 4000)
+
+    def moved_aside(self):
+        return [f for f in os.listdir(self.dir) if f.startswith("t.db.corrupt-")]
+
+    def test_worker_starts_with_a_new_database_when_its_own_is_corrupt(self):
+        football.start_database(self.path, self.logs.append)
+        self.assertEqual(len(self.moved_aside()), 1)
+        with closing(football.db_open(self.path)) as db:
+            self.assertEqual(football.meta_get(db, "worker")["pid"], os.getpid())
+
+    def test_job_that_finds_the_database_corrupt_runs_again_at_once(self):
+        args = argparse.Namespace(db=self.path, summary="")
+        job = football.Job("collect", 900, lambda api, a: football.db_open(a.db).close(), args)
+        with redirect_stderr(io.StringIO()):
+            self.assertFalse(football.run_job(job, None, args, self.logs.append))
+        self.assertEqual(len(self.moved_aside()), 1)
+        self.assertLessEqual(job.next, time.monotonic())
+        self.assertTrue(football.run_job(job, None, args, self.logs.append))
+
+
 class FakeFeed:
     """Stands in for melbet.Melbet in collect and settle."""
 
-    def __init__(self, games=(), results=(), fail=()):
+    def __init__(self, games=(), results=(), fail=(), pages=None):
         self.games, self.results_list, self.fail = list(games), list(results), set(fail)
+        self.pages = pages      # the matches that still have a page, by id (None: every match has)
         self.coverage, self.failed, self.malformed = [], [], 0
         self.fresh, self.fetched, self.looked_up = None, [], []
 
@@ -261,6 +307,8 @@ class FakeFeed:
 
     def game(self, mid, live=False, expected=None, main_only=False):
         self.fetched.append(mid)
+        if self.pages is not None:
+            return (self.pages[mid], []) if mid in self.pages else None
         return match(mid, odds=[melbet.Odd(17, 9, 2.5, 1.9), melbet.Odd(17, 10, 2.5, 1.9)]), []
 
     def results(self, start, days=2, league_id=None):
@@ -305,6 +353,58 @@ class Collecting(WithDatabase):
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM odds WHERE match_id=3").fetchone()[0], 2)
 
+
+    def test_current_odds_leaves_out_withdrawn_prices(self):
+        line = lambda p, c: melbet.Odd(17, 9, p, c)
+        args = self.args(live=False, hours=None, full=False)
+        self.quiet(football.cmd_collect, FakeFeed([match(1, odds=[line(2.5, 1.9), line(3.5, 3.0)])]), args)
+        with closing(sqlite3.connect(self.path)) as db:       # that round was a while ago
+            db.execute("UPDATE odds SET updated_at = updated_at - 900")
+            db.commit()
+        self.quiet(football.cmd_collect, FakeFeed([match(1, odds=[line(2.5, 1.8)])]), args)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT line, price FROM current_odds").fetchall(), [(2.5, 1.8)])
+            self.assertEqual(db.execute("SELECT count(*) FROM odds").fetchone()[0], 2)    # still there to settle
+
+    def rounds(self, *feeds, **kw):
+        """Collect from each feed in turn, a quarter of an hour apart."""
+        for feed in feeds:
+            with closing(football.db_open(self.path)) as db:
+                db.execute("UPDATE matches SET seen_at = seen_at - 900, priced_at = priced_at - 900")
+                db.execute("UPDATE odds SET updated_at = updated_at - 900")
+                db.commit()
+            self.quiet(football.cmd_collect, feed, self.args(**{**dict(live=False, hours=None, full=False), **kw}))
+
+    def test_match_that_melbet_replaced_is_marked_withdrawn(self):
+        price = [melbet.Odd(1, 1, None, 1.9)]
+        a, b, again = match(1, odds=price), match(2, odds=price), match(3, odds=price)
+        again.home, again.away = b.home, b.away                    # b again, under a new id
+        second = FakeFeed([a, again], pages={2: b})                # and its old page is still there
+        self.rounds(FakeFeed([a, b]), second)
+        self.assertEqual([self.row(i, "withdrawn_at IS NOT NULL")[0] for i in (1, 2, 3)], [0, 1, 0])
+        self.assertEqual(second.fetched, [])                       # no request needed to tell
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT match_id FROM current_odds ORDER BY 1")], [1, 3])
+        self.assertIn("2 upcoming", self.quiet(football.cmd_status, None, self.args(check=None))[1])
+        self.rounds(FakeFeed([a, b, again]))                  # it is back
+        self.assertEqual(self.row(2, "withdrawn_at"), (None,))
+
+    def test_match_that_melbet_took_down_is_marked_withdrawn(self):
+        self.rounds(FakeFeed([match(1), match(2)]), FakeFeed([match(1)], pages={}))
+        self.assertEqual([self.row(i, "withdrawn_at IS NOT NULL")[0] for i in (1, 2)], [0, 1])
+
+    def test_match_that_moved_out_of_range_gets_its_new_kickoff(self):
+        moved = match(2, kickoff=NOW + 9 * 86400)
+        self.rounds(FakeFeed([match(1), match(2)]), FakeFeed([match(1)], pages={2: moved}), hours=48)
+        self.assertEqual(self.row(2, "kickoff, withdrawn_at"), (NOW + 9 * 86400, None))
+
+    def test_nothing_is_marked_withdrawn_when_a_league_failed_or_kickoff_is_near(self):
+        failed = FakeFeed([match(1)], pages={})
+        failed.failed, failed.coverage = ["League 1: down"], [dict(league="x", counted=1, fetched=1, listing_only=0)]
+        self.rounds(FakeFeed([match(1), match(2), match(3, kickoff=NOW + 300)]), failed)
+        self.assertEqual(self.row(2, "withdrawn_at"), (None,))
+        self.rounds(FakeFeed([match(1), match(2)], pages={}))
+        self.assertEqual(self.row(3, "withdrawn_at"), (None,))         # it is about to go live
 
     def test_collect_fails_when_no_league_could_be_fetched(self):
         feed = FakeFeed()
@@ -357,6 +457,17 @@ class Settling(WithDatabase):
         feed.results_list = [self.result(4, 40, NOW - 3 * 3600)]
         self.assertEqual(self.settle(feed), 0)
         self.assertEqual(self.row(4)[0], "finished")
+
+    def test_withdrawn_copy_settles_from_the_result_under_the_new_id(self):
+        ko = NOW - 3 * 3600
+        self.add(7, 70, ko)
+        with closing(football.db_open(self.path)) as db:
+            db.execute("UPDATE matches SET withdrawn_at=?", (ko - 86400,))
+            db.commit()
+        result = self.result(8, 70, ko)
+        result.home, result.away = "H7", "A7"
+        self.assertEqual(self.settle(FakeFeed(results=[result])), 0)
+        self.assertEqual(self.row(7, "status, result_id"), ("finished", 8))
 
     def test_settle_fails_when_no_result_could_be_fetched(self):     # so that `status --check` sees it
         self.add(6, 60, NOW - 3 * 3600)

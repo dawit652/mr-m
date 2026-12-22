@@ -268,7 +268,8 @@ CREATE TABLE IF NOT EXISTS matches (
   seen_at INTEGER,                    -- when the feed last listed it
   priced_at INTEGER,                  -- when its main prices were last fetched
   full_at INTEGER,                    -- when every market was last fetched (collect --full)
-  checked_at INTEGER);                -- when settle last looked for its result
+  checked_at INTEGER,                 -- when settle last looked for its result
+  withdrawn_at INTEGER);              -- when Melbet was found to have taken it down before kickoff
 CREATE TABLE IF NOT EXISTS odds (
   match_id INTEGER, scope TEXT,       -- match | 1st half | 2nd half | corners | ...
   grp INTEGER, type INTEGER, line REAL, price REAL, price_text TEXT,
@@ -278,25 +279,38 @@ CREATE TABLE IF NOT EXISTS odds (
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);   -- what `run` is doing, for `status`
 CREATE INDEX IF NOT EXISTS matches_by_status ON matches(status, kickoff);
 """
-ADDED_COLUMNS = ("result_id", "seen_at", "priced_at", "full_at", "checked_at")   # since version 1.0
+ADDED_COLUMNS = ("result_id", "seen_at", "priced_at", "full_at", "checked_at", "withdrawn_at")   # since 1.0
+# odds keeps every price seen, as settle needs them; Melbet withdraws some (a handicap line
+# moves, a market closes). These are the ones still on offer when their match was last looked at.
+CURRENT_ODDS = """CREATE VIEW IF NOT EXISTS current_odds AS
+  SELECT o.* FROM odds o JOIN matches m ON m.id = o.match_id
+  WHERE m.withdrawn_at IS NULL AND o.updated_at >= coalesce(m.full_at, m.priced_at, 0)"""
 
 
 def db_open(path):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     db = sqlite3.connect(path, timeout=60)     # another command may be writing: wait for it
-    # WAL: reading (fixtures, status, ...) never waits for run's writes, and a crash or a power
-    # cut can lose the last write at most, never the file
+    try:
+        return db_prepare(db, path)
+    except BaseException:
+        db.close()                             # Windows can't move a file aside while it is open
+        raise
+
+
+def db_prepare(db, path):
+    # WAL: reading (status, ...) never waits for run's writes. A crash loses nothing that was
+    # written; a power cut can undo the last few writes. Neither damages the file.
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=NORMAL")
     cols = {r[1] for r in db.execute("PRAGMA table_info(odds)")}
     if cols and "scope" not in cols:
-        db.close()
         sys.exit(f"{path} was made by an older version of this tool: move it away or use --db")
     db.executescript(SCHEMA)
     have = {r[1] for r in db.execute("PRAGMA table_info(matches)")}
     for col in ADDED_COLUMNS:
         if col not in have:
             db.execute(f"ALTER TABLE matches ADD COLUMN {col} INTEGER")
+    db.execute(CURRENT_ODDS)
     db.commit()
     return db
 
@@ -356,7 +370,7 @@ def save_games(db, games, now, beat=lambda expect=0.0: None):
         db.execute("""INSERT INTO matches(id, league_id, league, home, away, kickoff, seen_at, priced_at)
                       VALUES(?,?,?,?,?,?,?,?)
                       ON CONFLICT(id) DO UPDATE SET league=excluded.league, home=excluded.home,
-                      away=excluded.away, kickoff=excluded.kickoff, seen_at=excluded.seen_at,
+                      away=excluded.away, kickoff=excluded.kickoff, seen_at=excluded.seen_at, withdrawn_at=NULL,
                       priced_at=coalesce(excluded.priced_at, priced_at) WHERE status='pending'""",
                    (m.id, m.league_id, m.league, m.home, m.away, int(m.kickoff.timestamp()), now,
                     now if m.priced else None))
@@ -366,6 +380,36 @@ def save_games(db, games, now, beat=lambda expect=0.0: None):
             beat(60)
     db.commit()
     return n
+
+
+def check_unlisted(db, api, args, now, limit=60):
+    """Look up the saved upcoming matches that this round didn't list. Melbet takes matches down,
+    often to list them again at once under a new id (11 in five minutes, once): those are marked
+    withdrawn, so that they don't count as upcoming twice. settle still settles their prices,
+    from the same match's result. One whose page is still there has only moved, e.g. past
+    --hours: its kickoff is updated. Returns how many were withdrawn."""
+    unlisted = """FROM matches m WHERE status='pending' AND withdrawn_at IS NULL AND coalesce(seen_at, 0) < ?
+                  AND kickoff > ? AND kickoff <= ?"""     # just before kickoff, a match moves to the live feed
+    span = (now, int(time.time()) + 900, now + args.hours * 3600 if args.hours else 2 ** 62)
+    # listed under another id in this very round: replaced, even if its old page is still there
+    gone = db.execute(f"""UPDATE matches SET withdrawn_at=? WHERE id IN (SELECT id {unlisted} AND EXISTS (
+                          SELECT 1 FROM matches n WHERE n.league_id=m.league_id AND n.kickoff=m.kickoff
+                          AND n.home=m.home AND n.away=m.away AND n.id != m.id AND n.seen_at=?))""",
+                      (now, *span, now)).rowcount
+    rows = db.execute(f"SELECT id, league_id, league, home, away {unlisted} ORDER BY kickoff", span).fetchall()
+    rows = [r for r in rows if keep(melbet.Match(r[0], r[2] or "", r[1], r[3] or "", r[4] or "", None), args)]
+    for mid, *_ in rows[:limit]:                    # any others: next round
+        try:
+            found = api.game(mid, main_only=True)
+        except Exception:                           # not known: ask again next round
+            break
+        if found:
+            save_games(db, [found[0]], now)
+        else:
+            db.execute("UPDATE matches SET withdrawn_at=? WHERE id=?", (now, mid))
+            gone += 1
+    db.commit()
+    return gone
 
 
 def full_markets(api, m, live):
@@ -401,7 +445,8 @@ def collect(api, args, db):
     report_coverage(api)
     if api.failed and not api.coverage:
         raise melbet.FeedError(f"no league could be fetched: {api.failed[0]}")
-    n = save_games(db, games, now, api.beat)
+    save_games(db, games, now, api.beat)
+    gone = 0 if args.live or api.failed else check_unlisted(db, api, args, now)
     done, left, failed = 0, 0, []
     if args.full:
         queue = full_queue(games, dict(db.execute("SELECT id, full_at FROM matches")), now) if tiered else games
@@ -425,12 +470,13 @@ def collect(api, args, db):
             streak = 0
             if rows is not None:
                 at = int(time.time())
-                n += save_prices(db, m.id, rows, at)
+                save_prices(db, m.id, rows, at)
                 db.execute("UPDATE matches SET full_at=?, priced_at=? WHERE id=?", (at, at, m.id))
                 db.commit()
                 done += 1
     n = db.execute("SELECT count(*) FROM odds WHERE updated_at >= ?", (now,)).fetchone()[0]   # each price once
-    args.summary = f"saved {len(games)} matches and {n} prices" + (f", every market of {done}" if args.full else "")
+    args.summary = f"saved {len(games)} matches and {n} prices" + (f", every market of {done}" if args.full else "") \
+        + (f"; Melbet withdrew {gone}" if gone else "")
     print(f"{args.summary} to {args.db}"
           + (f"; {left} more are due and follow in the next rounds, soonest kickoff first" if left else ""))
     if failed:
@@ -723,6 +769,30 @@ def quarantine(path, log):
     log(f"{path} was corrupt: moved it to {path}.corrupt-{stamp}; carrying on with a new database")
 
 
+def start_database(path, log):
+    """Open the worker's database, moving it aside first if it is corrupt, and note that a
+    worker has started. Returns what the last one left: the mirrors it learned, and the one
+    it got stuck on."""
+    try:
+        db = db_open(path)
+    except sqlite3.DatabaseError as e:
+        if not is_corrupt(e):
+            raise
+        quarantine(path, log)
+        db = db_open(path)
+    with closing(db):
+        learned, stuck = meta_get(db, "mirrors") or [], meta_get(db, "stuck") or {}
+        now = int(time.time())
+        for key, job in db.execute("SELECT key, value FROM meta WHERE key LIKE 'job %'").fetchall():
+            job = json.loads(job)
+            if (job.get("started") or 0) > (job.get("finished") or 0):    # the last worker died during it
+                meta_set(db, key, dict(job, finished=now, ok=False, error="interrupted: the worker stopped"))
+        meta_set(db, "worker", dict(pid=os.getpid(), started=now, version=melbet.__version__))
+        meta_set(db, "alive", now)
+        db.commit()
+    return learned, stuck
+
+
 def run_job(job, api, args, log):
     """Run one job; log how it went and record it for `status`. True unless it failed."""
     start, began = time.monotonic(), int(time.time())
@@ -740,6 +810,8 @@ def run_job(job, api, args, log):
             traceback.print_exc()           # not the network or a busy database: show where it happened
         if is_corrupt(e):
             quarantine(args.db, log)
+            start_database(args.db, log)
+            job.next = time.monotonic()     # fill the new one now, not at the next turn
     took = time.monotonic() - start
     if error is None:
         log(f"{job.name} done in {took:.0f} s" + (" (with problems, see above)" if code else ""))
@@ -754,16 +826,7 @@ def run_worker(api, args, log):
     for name in ("SIGINT", "SIGTERM", "SIGBREAK"):     # Ctrl+C, docker stop, systemctl stop: all the same
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), _interrupt)
-    with closing(db_open(args.db)) as db:
-        learned, stuck = meta_get(db, "mirrors") or [], meta_get(db, "stuck") or {}
-        now = int(time.time())
-        for key, job in db.execute("SELECT key, value FROM meta WHERE key LIKE 'job %'").fetchall():
-            job = json.loads(job)
-            if (job.get("started") or 0) > (job.get("finished") or 0):    # the last worker died during it
-                meta_set(db, key, dict(job, finished=now, ok=False, error="interrupted: the worker stopped"))
-        meta_set(db, "worker", dict(pid=os.getpid(), started=now, version=melbet.__version__))
-        meta_set(db, "alive", now)
-        db.commit()
+    learned, stuck = start_database(args.db, log)
     first = api.base
     api.remember(learned, avoid=stuck.get("base") if time.time() - (stuck.get("at") or 0) < 3600 else None)
     if api.base != first:
@@ -990,8 +1053,11 @@ def cmd_status(api, args):
             meta = {k: json.loads(v) for k, v in db.execute("SELECT key, value FROM meta")} if "meta" in tables else {}
             counts = dict(db.execute("SELECT status, count(*) FROM matches GROUP BY status")) \
                 if "matches" in tables else {}
-            upcoming = db.execute("SELECT count(*) FROM matches WHERE status='pending' AND kickoff > ?",
-                                  (now,)).fetchone()[0] if "matches" in tables else 0
+            cols = {r[1] for r in db.execute("PRAGMA table_info(matches)")}
+            gone = "withdrawn_at IS NOT NULL" if "withdrawn_at" in cols else "0"
+            upcoming, withdrawn = db.execute(f"SELECT count(*), coalesce(sum({gone}), 0) FROM matches "
+                                             "WHERE status='pending' AND kickoff > ?", (now,)).fetchone() \
+                if "matches" in tables else (0, 0)
             prices = db.execute("SELECT count(*) FROM odds").fetchone()[0] if "odds" in tables else 0
     except (sqlite3.Error, ValueError) as e:
         print(f"{path}: can't read it: {e}")
@@ -1000,6 +1066,7 @@ def cmd_status(api, args):
     worker, alive = meta.get("worker") or {}, meta.get("alive")
     jobs = {name: meta.get(f"job {name}") for name in ("collect", "settle", "recheck", "prune") if meta.get(f"job {name}")}
     waiting = counts.get("pending", 0) - upcoming
+    upcoming -= withdrawn
     problems = []
     if args.check is not None:
         if not alive or now - alive > 180:
@@ -1011,7 +1078,8 @@ def cmd_status(api, args):
                 problems.append(f"{name} hasn't succeeded for over {args.check:g} min")
     if args.json:
         dump(dict(database=path, bytes=size, prices=prices, worker=dict(worker, alive=alive), jobs=jobs,
-                  matches=dict(counts, upcoming=upcoming, waiting_for_result=waiting), problems=problems))
+                  matches=dict(counts, upcoming=upcoming, withdrawn=withdrawn, waiting_for_result=waiting),
+                  problems=problems))
     else:
         print(f"database  {path}, {size / 2 ** 20:.1f} MB, {prices} prices")
         if worker:
@@ -1028,7 +1096,7 @@ def cmd_status(api, args):
                   + (f": {j['summary']}" if j.get("summary") else ""))
         print(f"matches   {upcoming} upcoming, {waiting} waiting for a result, {counts.get('finished', 0)} finished, "
               f"{counts.get('canceled', 0)} canceled, {counts.get('check', 0)} to check by hand, "
-              f"{counts.get('no-result', 0)} without a result")
+              f"{counts.get('no-result', 0)} without a result" + (f", {withdrawn} withdrawn" if withdrawn else ""))
         if args.check is not None:
             print("healthy" if not problems else "UNHEALTHY: " + "; ".join(problems))
     return 1 if problems else 0
