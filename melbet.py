@@ -82,6 +82,7 @@ class Odd:
     line: float | None    # P: handicap, total or encoded score; None means 0
     price: float          # decimal odds, C
     text: str = ""        # the price exactly as the site shows it, CV
+    player: str = ""      # players' stats: whose price it is, PL.N
 
     @property
     def market(self):
@@ -90,7 +91,8 @@ class Odd:
     @property
     def pick(self):
         if not self.settleable:
-            return f"T{self.type}" + (f" ({self.line:g})" if self.line is not None else "")
+            return (f"T{self.type}" + (f" {self.player}" if self.player else "")
+                    + (f" ({self.line:g})" if self.line is not None else ""))
         if self.type == 731:
             return "%d:%d" % correct_score(self.line)
         if self.type in HANDICAPS:
@@ -108,13 +110,15 @@ class Odd:
         return (self.group, self.type) in SETTLEABLE
 
     def as_dict(self):
-        return dict(market=self.market, pick=self.pick, group=self.group, type=self.type,
-                    line=self.line, price=self.price, price_text=self.shown,
-                    settleable=self.settleable)
+        d = dict(market=self.market, pick=self.pick, group=self.group, type=self.type,
+                 line=self.line, price=self.price, price_text=self.shown, settleable=self.settleable)
+        if self.player:
+            d["player"] = self.player
+        return d
 
 
 def _odds(entries, group=None):
-    return [Odd(group or e["G"], e["T"], e.get("P"), e["C"], e.get("CV", ""))
+    return [Odd(group or e["G"], e["T"], e.get("P"), e["C"], e.get("CV", ""), (e.get("PL") or {}).get("N", ""))
             for e in entries if "C" in e and not e.get("B")]   # B = suspended
 
 
