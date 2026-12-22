@@ -14,5 +14,9 @@ RUN pip install . \
 
 USER melbet
 VOLUME /data
+# Unhealthy when the worker has stopped, or collect or settle hasn't succeeded for 90 minutes
+# (Melbet unreachable, a full disk, ...): `docker ps` shows it, and `status` says why.
+HEALTHCHECK --interval=5m --timeout=1m --start-period=30m --retries=3 \
+  CMD ["melbet-football", "status", "--check", "90"]
 ENTRYPOINT ["melbet-football"]
 CMD ["run"]

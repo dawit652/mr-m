@@ -4,6 +4,7 @@
 #   sudo cp deploy/melbet-football.service /etc/systemd/system/
 #   sudo systemctl enable --now melbet-football
 #   journalctl -u melbet-football -f                                       follow the log
+#   sudo MELBET_DB=/var/lib/mr-m/football.db /opt/mr-m/bin/melbet-football status    is it healthy?
 #   sudo MELBET_DB=/var/lib/mr-m/football.db /opt/mr-m/bin/melbet-football results    other commands
 [Unit]
 Description=Melbet football collector (mr-m): collect and settle on a schedule
@@ -15,9 +16,12 @@ DynamicUser=yes
 StateDirectory=mr-m
 Environment=MELBET_DB=/var/lib/mr-m/football.db
 Environment=MELBET_TZ=Africa/Addis_Ababa
+# Environment=MELBET_KEEP_DAYS=90
 ExecStart=/opt/mr-m/bin/melbet-football run
+# run restarts its own worker after a crash or a hang; this restarts run itself
 Restart=always
 RestartSec=60
+TimeoutStopSec=45
 
 [Install]
 WantedBy=multi-user.target

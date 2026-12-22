@@ -1,6 +1,7 @@
 # Tests on Windows, macOS and Linux, builds a standalone executable for each (no Python
-# needed to run it) and the server image. Pushing a tag such as v1.0.0 also publishes the
-# executables as a GitHub release.
+# needed to run it) and the server image. A tag such as v1.1.0 also publishes the executables
+# as a GitHub release: pushed with git, or made on GitHub's Releases page ("Draft a new
+# release", a new tag on main, Publish), where this then adds the files to that release.
 name: build
 
 on:
@@ -36,7 +37,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: pip install .
-      - run: python -m unittest test_settlement -v
+      - run: python -m unittest discover -v
       - run: melbet-football --version
       - name: Live check against Melbet (informational; the site may refuse this runner's network)
         continue-on-error: true
@@ -62,6 +63,8 @@ jobs:
       - run: pyinstaller --onefile --name melbet-football --collect-data tzdata football.py
       - run: dist/${{ matrix.file }} --version
       - run: dist/${{ matrix.file }} settle --db test.db
+      - name: "`run` starts its worker, and stops cleanly"
+        run: python .github/smoke_run.py dist/${{ matrix.file }}
       - name: Live check against Melbet (informational)
         continue-on-error: true
         run: dist/${{ matrix.file }} leagues --league 'England. Premier League$'
@@ -79,6 +82,18 @@ jobs:
       - run: docker build -t mr-m .
       - run: docker run --rm mr-m --version
       - run: docker run --rm mr-m settle
+      - name: "`run` in the container: the worker comes up, the health check passes, docker stop is clean"
+        run: |
+          docker run -d --name smoke mr-m run --league '^no such league$'
+          for i in $(seq 30); do
+            sleep 2
+            docker exec smoke melbet-football status --json | grep -q '"alive": [0-9]' && break
+          done
+          docker exec smoke melbet-football status
+          docker stop -t 60 smoke
+          docker logs smoke 2>&1 | tail -5
+          docker logs smoke 2>&1 | grep -q '\] stopped'
+          test "$(docker inspect -f '{{.State.ExitCode}}' smoke)" = 0
       - name: Live check against Melbet (informational)
         continue-on-error: true
         run: docker run --rm mr-m leagues --league 'England. Premier League$'
@@ -99,6 +114,12 @@ jobs:
           cp artifacts/melbet-football-windows-x64/melbet-football.exe release/melbet-football-windows-x64.exe
           cp artifacts/melbet-football-macos-arm64/melbet-football release/melbet-football-macos-arm64
           cp artifacts/melbet-football-linux-x64/melbet-football release/melbet-football-linux-x64
-      - run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+      - name: Publish the release, or add the files to the one made on GitHub's Releases page
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          fi
         env:
           GH_TOKEN: ${{ github.token }}

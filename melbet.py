@@ -7,19 +7,28 @@ README.md documents:
 - at most 50 games per list request;
 - at most `countevents` prices per match;
 - results windows of whole days that start on a whole hour.
+
+The client keeps going when the site doesn't: it retries network errors, 5xx and
+answers that aren't JSON, waits out the rate limit, moves to another mirror when
+one stops answering, and follows Melbet when it moves to a new domain.
 """
 from __future__ import annotations
 
+import random
 import re
 import sys
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import requests
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 BASE = "https://melbet-0905.com"
+# Mirrors, tried in this order when one stops answering. Since December 2026 melbet-0905.com's
+# web pages redirect to melbet.org; its data feed still answers on melbet-0905.com.
+MIRRORS = (BASE, "https://melbet.org")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 FOOTBALL = 1
@@ -28,6 +37,11 @@ ALL_MARKETS = 10000  # countevents: a match request returns at most this many pr
 DAY = 86400          # results windows must last exactly 1 or 2 days...
 HOUR = 3600          # ...and start on a whole hour (UTC)
 MAX_DELAY = 2.0      # seconds between requests, at most, after Melbet's rate limit (HTTP 429)
+TIMEOUT = (10, 30)   # seconds to connect, and to wait for each part of an answer
+RETRY_WAITS = (1, 3, 10, 30, 60, 60, 60)    # after a failed try: 8 tries in all, about 4 minutes
+RATE_LIMIT_WAITS = (2, 5, 10, 20, 30, 60, 60, 60, 60, 60)   # after each 429: about 6 minutes in all
+WRONG_REQUEST = (400, 406, 422)             # our request is wrong: trying again can't help
+BAD_DATA = (KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError)
 
 # Market groups (G) and outcome types (T) whose meaning was verified against
 # real prices (README, "Market codes"). Prices in other groups are collected
@@ -119,8 +133,15 @@ class Odd:
 
 
 def _odds(entries, group=None):
-    return [Odd(group or e["G"], e["T"], e.get("P"), e["C"], e.get("CV", ""), (e.get("PL") or {}).get("N", ""))
-            for e in entries if "C" in e and not e.get("B")]   # B = suspended
+    out = []
+    for e in entries or []:
+        try:
+            if "C" in e and not e.get("B"):     # B = suspended
+                out.append(Odd(group or e["G"], e["T"], e.get("P"), e["C"], e.get("CV", ""),
+                               (e.get("PL") or {}).get("N", "")))
+        except BAD_DATA:
+            continue          # one price in a shape we can't read: keep the others
+    return out
 
 
 @dataclass
@@ -138,6 +159,7 @@ class Match:
     period: str = ""
     minute: str = ""
     red_cards: tuple[int, int] | None = None
+    priced: bool = True     # False: from a listing without prices (the saved ones still stand)
 
     @classmethod
     def from_feed(cls, g):
@@ -332,43 +354,175 @@ def payout(outcome, price, stake=1.0):
 # --- client -----------------------------------------------------------------
 
 class Melbet:
-    def __init__(self, base=BASE, country=213, partner=8, gr=882, lng="en", delay=0.25,
+    """Client for the site's public JSON API.
+
+    base is a mirror, or several (a list or a comma-separated string) tried in order: when
+    one stops answering, the client moves to the next, and when every one has failed it asks
+    their home pages where Melbet has moved (a retired mirror redirects to its successor).
+    beat, when set, is called with how many seconds the client expects to wait, before each
+    request and each pause: the `run` worker's watchdog listens to it."""
+
+    def __init__(self, base=MIRRORS, country=213, partner=8, gr=882, lng="en", delay=0.25,
                  progress=False):
-        self.base, self.delay, self.progress = base.rstrip("/"), delay, progress
+        bases = base.split(",") if isinstance(base, str) else base
+        self.bases = list(dict.fromkeys(b.strip().rstrip("/") for b in bases if b and b.strip())) or [BASE]
+        self.base = self.bases[0]
+        self.delay = self.min_delay = delay
+        self.progress = progress
         self.country, self.partner, self.gr, self.lng = country, partner, gr, lng
-        self.s = requests.Session()
-        self.s.headers.update({"User-Agent": UA, "Accept": "application/json"})
         self.coverage = []   # after matches(): per league, Melbet's game count and games fetched
+        self.failed = []     # after matches() or results(): leagues that couldn't be fetched
+        self.malformed = 0   # games or results sent in a shape that couldn't be read (skipped)
+        self.beat = lambda expect=0.0: None
+        self._ok = self._misses = 0
+        self._looked = None  # when the mirrors' home pages were last asked where Melbet is
+        self.s = None
+        self._new_session()
+
+    @property
+    def host(self):
+        return urllib.parse.urlsplit(self.base).netloc
+
+    def _new_session(self):
+        old, self.s = self.s, requests.Session()
+        self.s.headers.update({"User-Agent": UA, "Accept": "application/json"})
+        if old is not None:
+            old.close()
 
     def _get(self, path, params):
-        """GET with retries. params is a list of pairs, sent in that order:
-        the feed answers 406/400 to any other order. On Melbet's rate limit
-        (429) it waits, then carries on more slowly."""
-        url = f"{self.base}/service-api/{path}"
-        for attempt in range(7):
+        """GET JSON from the API. params is a list of pairs, sent in that order: the feed
+        answers 406/400 to any other order.
+
+        Anything short of a wrong request is tried again: network errors, 5xx, an answer that
+        isn't JSON (a block or maintenance page), 403/404 from a retired mirror. Two failures
+        in a row on one mirror move to the next, which is tried at once; once every mirror has
+        failed, the waits grow (8 tries on one mirror, about 4 minutes, plus two for each other
+        mirror). Melbet's rate limit (429) makes it wait, then go more slowly."""
+        problems, failed_here, step, limited = [], set(), -1, 0
+        while True:
+            self.beat(sum(TIMEOUT) + 5)
             try:
-                r = self.s.get(url, params=params, timeout=30)
-            except (requests.ConnectionError, requests.Timeout):
-                if attempt == 6:
-                    raise
-                time.sleep(2 ** attempt)
+                r = self.s.get(f"{self.base}/service-api/{path}", params=params, timeout=TIMEOUT)
+            except requests.RequestException as e:
+                problem = type(e).__name__
+                self._new_session()              # its pooled connections may be broken
+            else:
+                if r.status_code == 200:
+                    try:
+                        data = r.json()
+                    except ValueError:
+                        data = None
+                    if isinstance(data, dict):
+                        if r.history:            # the mirror redirected: go there directly
+                            self._moved(r.url)
+                        self._answered()
+                        return data
+                    problem = f"HTTP 200 but not JSON ({r.headers.get('Content-Type') or 'no type'})"
+                elif r.status_code == 429 and limited < len(RATE_LIMIT_WAITS):
+                    # Melbet's limit: full match pages count more than lists, and a block can
+                    # last a few minutes. Wait it out, then go a little slower.
+                    self._slow_down()
+                    self._wait(RATE_LIMIT_WAITS[limited])
+                    limited += 1
+                    continue
+                elif r.status_code in WRONG_REQUEST:
+                    raise FeedError(f"HTTP {r.status_code} for {r.url}: {r.text[:200]}")
+                else:
+                    problem = f"HTTP {r.status_code}"
+            problems.append(f"{self.host}: {problem}")
+            failed_here.add(self.base)
+            if len(problems) >= len(RETRY_WAITS) + 1 + 2 * (len(self.bases) - 1):
+                raise FeedError(f"Melbet did not answer {path} in {len(problems)} tries: "
+                                + "; ".join(dict.fromkeys(problems)))
+            if self._missed(problem) and self.base not in failed_here:
+                step = 0                          # a mirror that hasn't failed yet: try it now
+            else:
+                step = min(step + 1, len(RETRY_WAITS) - 1)
+            self._wait(RETRY_WAITS[step])
+
+    def _answered(self):
+        self._misses = 0
+        self._ok += 1
+        if self.delay > self.min_delay and self._ok >= 200:    # calm for a while: speed up again
+            self.delay = max(self.min_delay, round(self.delay / 1.5, 2))
+            self._ok = 0
+        self.beat(self.delay + 5)
+        time.sleep(self.delay)
+
+    def _slow_down(self):
+        self._ok = 0
+        if self.delay < MAX_DELAY:
+            self.delay = min(round(self.delay * 1.5, 2), MAX_DELAY)
+            print(f"  Melbet rate limit: slowing to one request every {self.delay:g}s",
+                  file=sys.stderr, flush=True)
+
+    def _wait(self, seconds):
+        seconds *= random.uniform(0.8, 1.2)       # spread out, so that retries don't come in step
+        self.beat(seconds + 5)
+        time.sleep(seconds)
+
+    def _missed(self, problem):
+        """After two failures in a row on one mirror, move to the next one (True if it did);
+        after the last one, ask the mirrors' home pages whether Melbet has moved."""
+        self._misses += 1
+        if self._misses < 2:
+            return False
+        self._misses = 0
+        i = self.bases.index(self.base)
+        if i == len(self.bases) - 1:
+            self._discover()
+        nxt = self.bases[(i + 1) % len(self.bases)]
+        if nxt != self.base:
+            print(f"  Melbet: {self.host} is not answering ({problem}); switching to "
+                  f"{urllib.parse.urlsplit(nxt).netloc}", file=sys.stderr, flush=True)
+            self.base = nxt
+            return True
+        return False
+
+    def _discover(self):
+        """Ask each mirror's home page where the site lives now: Melbet redirects a retired
+        mirror to its successor (melbet-0905.com's pages go to melbet.org). At most every 10 min."""
+        now = time.monotonic()
+        if self._looked is not None and now - self._looked < 600:
+            return
+        self._looked = now
+        for base in list(self.bases):
+            self.beat(sum(TIMEOUT) + 5)
+            try:
+                r = self.s.get(base + "/", timeout=TIMEOUT, allow_redirects=False)
+            except requests.RequestException:
                 continue
-            if r.status_code == 200:
-                time.sleep(self.delay)
-                return r.json()
-            if r.status_code == 429 and attempt < 6:
-                # Melbet's limit: full match pages count more than lists, and a block
-                # can last up to about a minute. Wait it out, then go a little slower.
-                if self.delay < MAX_DELAY:
-                    self.delay = min(round(self.delay * 1.5, 2), MAX_DELAY)
-                    print(f"  Melbet rate limit: slowing to one request every {self.delay:g}s",
-                          file=sys.stderr, flush=True)
-                time.sleep((2, 5, 10, 20, 30, 60)[attempt])
-                continue
-            if r.status_code in (500, 502, 503, 504) and attempt < 6:
-                time.sleep(2 ** attempt)
-                continue
-            raise FeedError(f"HTTP {r.status_code} for {r.url}: {r.text[:200]}")
+            if r.is_redirect:
+                self._add_mirror(urllib.parse.urljoin(base + "/", r.headers["Location"]), base)
+
+    def _moved(self, url):
+        new = self._add_mirror(url, self.base)
+        if new and new != self.base:
+            self.base = new
+
+    def _add_mirror(self, url, came_from=None):
+        """Add the site at url to the mirrors if it is a Melbet site; return it (None if not)."""
+        u = urllib.parse.urlsplit(str(url))
+        if u.scheme not in ("http", "https") or \
+                not any(label.startswith("melbet") for label in (u.hostname or "").split(".")):
+            return None
+        base = f"{u.scheme}://{u.netloc}"
+        if base not in self.bases:
+            self.bases.append(base)
+            if came_from:
+                print(f"  Melbet: {urllib.parse.urlsplit(came_from).netloc} redirects to {u.netloc}: "
+                      f"added it as a mirror", file=sys.stderr, flush=True)
+        return base
+
+    def remember(self, learned=(), avoid=None):
+        """Start from what an earlier run learned: the mirrors Melbet redirected it to are added
+        after the given ones, and the mirror `avoid` (one a run got stuck on) is tried last."""
+        for base in learned:
+            self._add_mirror(base)
+        if avoid in self.bases and len(self.bases) > 1:
+            self.bases.remove(avoid)
+            self.bases.append(avoid)
+            self.base = self.bases[0]
 
     def _say(self, text):
         if self.progress:
@@ -377,6 +531,14 @@ class Melbet:
     @staticmethod
     def _feed(live):
         return "LiveFeed" if live else "LineFeed"
+
+    def _match(self, g):
+        """A Match from a feed game, or None (counted in self.malformed) if it can't be read."""
+        try:
+            return Match.from_feed(g)
+        except BAD_DATA:
+            self.malformed += 1
+            return None
 
     # leagues and matches -----------------------------------------------------
 
@@ -390,7 +552,8 @@ class Melbet:
             p = [("sport", FOOTBALL), ("lng", self.lng)]
             p += [("tf", int(hours * 60))] if hours else []
             p += [("country", self.country), ("partner", self.partner), ("gr", self.gr)]
-        return self._get(f"{self._feed(live)}/GetChampsZip", p).get("Value") or []
+        return [lg for lg in self._get(f"{self._feed(live)}/GetChampsZip", p).get("Value") or []
+                if isinstance(lg, dict) and lg.get("LI")]
 
     def _list(self, live, league_id=None):
         """One list request: up to 50 games with their main prices."""
@@ -403,52 +566,79 @@ class Melbet:
             p = who + [("count", PAGE), ("lng", self.lng), ("mode", 4),
                        ("country", self.country), ("partner", self.partner),
                        ("getEmpty", "true"), ("gr", self.gr)]
-        return [Match.from_feed(g) for g in self._get(f"{self._feed(live)}/Get1x2_VZip", p).get("Value") or []]
+        games = self._get(f"{self._feed(live)}/Get1x2_VZip", p).get("Value") or []
+        return [m for m in map(self._match, games) if m]
 
     def _champ(self, league_id, live=False):
         """Every game of one league, without prices: no 50-game cap."""
         p = [("champ", league_id), ("lng", self.lng), ("country", self.country),
              ("partner", self.partner), ("gr", self.gr)]
-        return (self._get(f"{self._feed(live)}/GetChampZip", p).get("Value") or {}).get("G") or []
+        games = (self._get(f"{self._feed(live)}/GetChampZip", p).get("Value") or {}).get("G") or []
+        return [g for g in games if isinstance(g, dict) and g.get("I")]
 
-    def league_matches(self, league, live=False):
-        """Every game of one league (a dict from leagues()), with prices: the
-        union of the price list and the full league listing. Games only in the
-        listing (past the price list's 50) are fetched one by one."""
+    def league_matches(self, league, live=False, thorough=True, fresh=frozenset()):
+        """Every game of one league (a dict from leagues()), with prices: the union of the
+        price list and the full league listing. Games only in the listing (past the price
+        list's 50) are fetched one by one, except those in `fresh` (their saved prices are
+        recent), which come without prices (priced=False).
+
+        thorough=False skips the full listing when the price list is evidently complete:
+        under 50 games and at least Melbet's count for the league. Checked on all 182
+        leagues on 2026-12-22, the listing then never had a game the list lacked."""
         games = self._list(live, league["LI"])
-        have = {m.id for m in games}
-        # Neither list is complete on its own: the price list stops at 50 games and
-        # has occasionally carried a game the full listing lacked. Take both.
-        missing = [g for g in self._champ(league["LI"], live) if g["I"] not in have]
+        counted = league.get("GC") or 0
+        listed = thorough or len(games) >= PAGE or len(games) < counted
+        missing = []
+        if listed:
+            have = {m.id for m in games}
+            missing = [g for g in self._champ(league["LI"], live) if g["I"] not in have]
         for g in missing:
-            found = self.game(g["I"], live, main_only=True)
-            games.append(found[0] if found else Match.from_feed(g))
-        self.coverage.append(dict(league=league["L"], counted=league.get("GC", 0), fetched=len(games),
-                                  listing_only=len(missing)))
+            found = None if g["I"] in fresh else self.game(g["I"], live, main_only=True)
+            m = found[0] if found else self._match(g)
+            if m is None:
+                continue
+            m.priced = bool(found)
+            games.append(m)
+        self.coverage.append(dict(league=league.get("L", ""), counted=counted, fetched=len(games),
+                                  listing_only=len(missing), listing=listed))
         return games
 
-    def matches(self, live=False, hours=None, league_filter=None):
+    def matches(self, live=False, hours=None, league_filter=None, thorough=True, fresh=frozenset()):
         """Every football match Melbet lists: pre-match (optionally only those
         kicking off within `hours`) or live; league_filter is a regex on league
-        names. Afterwards self.coverage holds, per league, Melbet's summary
-        count (GC, which can lag) and the number of games fetched.
+        names; thorough and fresh: see league_matches. Afterwards self.coverage holds,
+        per league, Melbet's summary count (GC, which can lag) and the number of games
+        fetched, and self.failed the leagues that kept failing: they are skipped, so one
+        league's trouble costs nothing else (after three in a row it stops: then it's
+        Melbet that is down, not a league).
         Live uses one request when that is clearly complete (under 50 games and
         equal to the summary counts), otherwise it goes league by league."""
         every = self.leagues(live, None if live else hours)
-        leagues = [lg for lg in every if not league_filter or re.search(league_filter, lg["L"], re.I)]
+        leagues = [lg for lg in every if not league_filter or re.search(league_filter, lg.get("L", ""), re.I)]
+        self.failed, self.malformed = [], 0
         if live:
             games = self._list(True)
             if len(games) < PAGE and len(games) == sum(lg.get("GC", 0) for lg in every):
                 ids = {lg["LI"] for lg in leagues}
                 games = [m for m in games if m.league_id in ids]
-                self.coverage = [dict(league=lg["L"], counted=lg.get("GC", 0), listing_only=0,
+                self.coverage = [dict(league=lg.get("L", ""), counted=lg.get("GC", 0), listing_only=0, listing=False,
                                       fetched=sum(m.league_id == lg["LI"] for m in games)) for lg in leagues]
                 return sorted(games, key=lambda m: (m.kickoff, m.id))
-        found, self.coverage = {}, []
+        found, self.coverage, streak = {}, [], 0
         for i, lg in enumerate(leagues, 1):
             if i % 25 == 0 or i == len(leagues):
                 self._say(f"  {i}/{len(leagues)} leagues")
-            for m in self.league_matches(lg, live):
+            try:
+                games = self.league_matches(lg, live, thorough, fresh)
+            except Exception as e:      # this league only: the others carry on
+                self.failed.append(f"{lg.get('L') or lg['LI']}: {type(e).__name__}: {e}"[:300])
+                streak += 1
+                if streak == 3 and i < len(leagues):
+                    self.failed.append(f"{len(leagues) - i} more leagues not tried: Melbet is not answering")
+                    break
+                continue
+            streak = 0
+            for m in games:
                 found[m.id] = m
         games = list(found.values())
         if hours and not live:
@@ -470,18 +660,18 @@ class Melbet:
                  ("countevents", want), ("grMode", 4), ("partner", self.partner), ("topGroups", ""),
                  ("country", self.country), ("marketType", 1), ("gr", self.gr)]
             v = self._get(f"{self._feed(live)}/GetGameZip", p).get("Value")
-            if not v or "I" not in v:
+            if not isinstance(v, dict) or "I" not in v:
                 return None
-            sent = sum(len(col) for grp in v.get("GE", []) for col in grp.get("E", []))
+            sent = sum(len(col) for grp in v.get("GE") or [] for col in grp.get("E") or [])
             if main_only or sent < want or (v.get("EC") or 0) <= sent:
                 break
             want = min(v["EC"] + 50, ALL_MARKETS)       # cut short: ask for all of them
         m = Match.from_feed(v)
-        m.odds = [o for grp in v.get("GE", []) for col in grp.get("E", []) for o in _odds(col, grp["G"])]
+        m.odds = [o for grp in v.get("GE") or [] for col in grp.get("E") or [] for o in _odds(col, grp.get("G"))]
         # pre-match sub-games are fetched by CI, live ones (which have no CI) by I
         subs = [dict(id=x.get("CI") or x.get("I"), stat=x.get("TG") or "", period=x.get("PN") or "",
                      scope=scope_of(x.get("TG"), x.get("PN")), prices=x.get("EC"))
-                for x in v.get("SG", [])]
+                for x in v.get("SG") or [] if x.get("CI") or x.get("I")]
         return m, subs
 
     # results -----------------------------------------------------------------
@@ -495,20 +685,40 @@ class Melbet:
     def result_leagues(self, start, days=1):
         """Leagues with finished football games that kicked off in [start, start + days)."""
         p = self._rparams(start, days, sportIds=FOOTBALL)
-        return self._get("result/web/api/v2/champs", p).get("items") or []
+        return [c for c in self._get("result/web/api/v2/champs", p).get("items") or []
+                if isinstance(c, dict) and c.get("id")]
 
     def results(self, start, days=1, league_id=None, league_filter=None):
         """Finished football matches that kicked off in [start, start + days).
-        start is a unix time, rounded down to the hour; days must be 1 or 2."""
+        start is a unix time, rounded down to the hour; days must be 1 or 2.
+        Results only list a match once it has finished (checked on 2026-12-22 against
+        111 matches in play). For one league_id, a failure raises; across leagues, a
+        league that keeps failing is skipped and listed in self.failed."""
         if league_id:
             ids = [league_id]
         else:
             ids = [c["id"] for c in self.result_leagues(start, days)
-                   if not league_filter or re.search(league_filter, c["name"], re.I)]
-        out = []
+                   if not league_filter or re.search(league_filter, c.get("name", ""), re.I)]
+            self.failed = []
+        out, streak = [], 0
         for i, cid in enumerate(ids, 1):
             if len(ids) > 20 and i % 20 == 0:
                 self._say(f"  results: league {i}/{len(ids)}")
-            data = self._get("result/web/api/v3/games", self._rparams(start, days, champId=cid))
-            out += [Result.from_api(g) for g in data.get("items") or []]
+            try:
+                data = self._get("result/web/api/v3/games", self._rparams(start, days, champId=cid))
+            except Exception as e:
+                if league_id:
+                    raise
+                self.failed.append(f"league {cid}: {type(e).__name__}: {e}"[:300])
+                streak += 1
+                if streak == 3 and i < len(ids):
+                    self.failed.append(f"{len(ids) - i} more leagues not tried: Melbet is not answering")
+                    break
+                continue
+            streak = 0
+            for g in data.get("items") or []:
+                try:
+                    out.append(Result.from_api(g))
+                except BAD_DATA:
+                    self.malformed += 1
         return sorted(out, key=lambda r: (r.kickoff, r.id))

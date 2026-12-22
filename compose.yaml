@@ -1,6 +1,7 @@
 # On the server, in this folder:
 #   docker compose up -d --build                           start; restarts with the server
 #   docker compose logs -f                                 follow the log
+#   docker compose exec melbet melbet-football status      what it is doing, and whether it is healthy
 #   docker compose exec melbet melbet-football fixtures    any other command, same database
 #   git pull && docker compose up -d --build               update
 services:
@@ -8,10 +9,12 @@ services:
     build: .
     image: mr-m:latest
     restart: unless-stopped
+    stop_grace_period: 45s           # time to finish the current write and stop cleanly
     command: ["run"]                 # e.g. ["run", "--full", "--hours", "48", "--collect-every", "10"]
     environment:
       MELBET_TZ: Africa/Addis_Ababa
-      # MELBET_BASE: https://melbet-0905.com     # if Melbet moves to another mirror
+      # MELBET_KEEP_DAYS: "90"       # forget matches older than this, so the database stops growing
+      # MELBET_BASE: https://melbet-0905.com,https://melbet.org   # mirrors, tried in this order
     volumes:
       - data:/data                   # football.db lives here and survives updates
 

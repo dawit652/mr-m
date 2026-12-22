@@ -5,14 +5,16 @@ settlement. Everything comes from the site's public JSON API, checked against th
 
 | File | What it is |
 |---|---|
-| `football.py` | Command-line tool: leagues, fixtures, live, odds, results, collect, settle, run |
+| `football.py` | Command-line tool: leagues, fixtures, live, odds, results, collect, settle, run, status |
 | `melbet.py` | Library behind it: API client, parsers, settlement rules |
-| `test_settlement.py` | Settlement tests built on real results (`python3 -m unittest test_settlement`) |
+| `test_settlement.py` | Settlement tests built on real results |
+| `test_reliability.py` | Reliability tests: retries, mirrors, contained failures, schedules, the supervisor. `python3 -m unittest -v` runs both |
 | `discover.py` | The endpoint probe from the first investigation |
 | `pyproject.toml` | Makes it installable as the `melbet-football` command: `pip install .` |
 | `Dockerfile`, `compose.yaml` | The server image: `docker compose up -d --build` |
 | `deploy/melbet-football.service` | The same as a systemd service, for a Linux server without Docker |
-| `.github/workflows/build.yml` | Tests on Windows, macOS and Linux and builds the executables and the image |
+| `.github/workflows/build.yml` | Tests on Windows, macOS and Linux, builds the executables and the image, publishes releases |
+| `.github/smoke_run.py` | The build's check that `run` starts, and stops cleanly, in each executable |
 
 ## Install
 
@@ -38,7 +40,9 @@ This installs the `melbet-football` command. Every command below works the same 
 
 To keep collecting and settling while the PC is on, run `melbet-football run`, and stop it with Ctrl+C. To start it
 automatically on Windows, use Task Scheduler: *Create Basic Task*, trigger *When I log on*, action *Start a program*
-with the executable and the arguments `run --db C:\Users\<you>\melbet\football.db`.
+with the executable and the arguments
+`run --db C:\Users\<you>\melbet\football.db --log C:\Users\<you>\melbet\run.log`. Check on it any time with
+`melbet-football status --db C:\Users\<you>\melbet\football.db`.
 
 ### On a server
 
@@ -48,23 +52,90 @@ git clone https://github.com/dawit652/mr-m && cd mr-m
 docker compose up -d --build
 ```
 It restarts with the server and keeps its database in the `data` volume across updates. Follow the log with
-`docker compose logs -f`. Run any other command against the same database with
+`docker compose logs -f`, and check on it with `docker compose exec melbet melbet-football status`; `docker ps` also
+shows it as `healthy` or `unhealthy`. Run any other command against the same database with
 `docker compose exec melbet melbet-football fixtures --hours 6`. Update with `git pull && docker compose up -d --build`.
 
 Without Docker, on Linux with systemd: the steps are at the top of `deploy/melbet-football.service`.
+
+### Publishing a release
+
+Push a tag from a clone (`git tag v1.1.0 && git push origin v1.1.0`), or on GitHub: *Releases*, *Draft a new
+release*, a new tag such as `v1.1.0` on `main`, *Publish release*. Either way the build attaches the three
+executables to the release, about 10 minutes later.
 
 ### What `run` does
 
 `run` keeps the database current until it is stopped:
 - every 15 minutes it collects every upcoming match and its main prices (`--collect-every`, `--hours`);
 - every 15 minutes it settles what has finished (`--settle-every`);
-- once a day it rechecks the last 3 days of results.
+- once a day it rechecks the last 3 days of results, and with `--keep-days N` it forgets matches older than N days,
+  so that the database stops growing.
 
-Errors such as the network going down are logged and retried next time. `--full` also collects every market and the
-halves and corners: about 6 requests a match, so start with `--hours 24`. The settings can also come from the
-environment: `MELBET_DB` (database file), `MELBET_TZ` (time zone) and `MELBET_BASE` (site mirror, if Melbet moves).
+`--full` also collects every market and the halves and corners: about 6 requests a match. The settings can also come
+from the environment: `MELBET_DB` (database file), `MELBET_TZ` (time zone), `MELBET_BASE` (site mirrors),
+`MELBET_KEEP_DAYS` and `MELBET_LOG` (a log file, rolled over at 5 MB, as with `--log`).
 
-The PC or server must be able to reach `melbet-0905.com`.
+It spends requests where they matter:
+- Every round fetches every league's price list, so the main prices of every match listed there are at most one round
+  old. A league's full listing (see "Every match, nothing left out") can only add games when the list is cut at 50 or
+  has fewer games than Melbet counts, so in between, `run` fetches it only then. Every league's listing is still
+  fetched once an hour. On 2026-12-22 that left out 171 of 182 listings and missed no game. On the whole feed, a
+  thorough round took 261 seconds and 661 requests (1,787 matches, 58,941 prices); the quick round after it took
+  80 seconds and 195 requests, and saw every one of those matches plus 20 added since.
+- Games only in a listing (past a list's 50) get their prices one by one, and with `--full` every match gets every
+  market, as often as its kickoff needs: within 3 hours of kickoff every round, within 24 hours hourly, later every
+  4 hours. A round spends at most 60% of the collect interval on these, soonest kickoff first, and leaves the rest
+  for the next rounds. In 60 seconds a round fetched every market of 67 matches; every market of the 26 Premier
+  League matches (40,930 prices) took 43 seconds.
+- A result is looked up at every settle for 6 hours after kickoff, then hourly until 2 days after, then every
+  6 hours. A match still without a result 14 days after kickoff gets the status `no-result`, and its prices stay
+  unsettled: nothing is settled on a guess.
+
+The PC or server must be able to reach Melbet (`melbet-0905.com` or one of its mirrors).
+
+### When something breaks
+
+`run` is built to recover by itself:
+- **It restarts.** `run` is a supervisor: it starts the worker (the same program, with `--worker`) and starts it
+  again whenever it stops: a crash, a kill, running out of memory. The waits between restarts grow from 5 seconds to
+  5 minutes, and drop back once a worker has run for 10 minutes.
+- **A hang is caught.** A watchdog restarts the worker after 10 minutes without progress (`MELBET_WATCHDOG`, in
+  seconds), e.g. a connection that sends a byte now and then and so never times out. The next worker starts on
+  another mirror.
+- **Mirrors.** Melbet is tried at `melbet-0905.com`, then `melbet.org` (`--base` or `MELBET_BASE`: a comma-separated
+  list, tried in order). Two failures in a row on one move to the next. When every mirror has failed, it asks their
+  home pages where Melbet has moved, because a retired mirror redirects to its successor. On 2026-12-22,
+  `melbet-0905.com`'s pages already redirected to `melbet.org` while its API still answered. Mirrors found that way
+  are remembered across restarts. `melbet.org` could not be reached from the test machine, so it is untested as an
+  API mirror.
+- **Retries.** Network errors, server errors and pages that aren't JSON (a maintenance or block page) are retried
+  with growing waits, about 4 minutes per mirror. Melbet's rate limit makes it wait, then go more slowly, and speed
+  up again later. A league or match that keeps failing is skipped for that round and fetched again in the next,
+  without holding up the others. After 3 failing leagues in a row, the round stops early, because then Melbet itself
+  isn't answering. Every problem is reported, and `fixtures`, `live`, `results`, `collect` and `settle` then exit
+  with 1.
+- **The database** is SQLite in WAL mode: other commands can read it while `run` writes, and a crash or power cut
+  loses at most the last write. Matches are saved and settled one by one, so an interruption keeps what was done. A
+  database that has become corrupt is moved aside (`football.db.corrupt-<time>`, for `sqlite3 .recover`), and a new
+  one is started.
+- **Stopping** with Ctrl+C, `docker stop` or `systemctl stop` finishes the current write and exits cleanly. If the
+  supervisor is killed outright, the worker notices and stops too.
+
+`status` shows how it is doing (real output from `run --full --league 'England. Premier League$'`):
+```
+database  /home/me/melbet/football.db, 4.2 MB, 40930 prices
+worker    alive 14 s ago; pid 1482, version 1.1.0, started 74 s ago
+collect   ok; last success 31 s ago (took 43 s): saved 26 matches and 40930 prices, every market of 26
+settle    ok; last success 31 s ago (took 0 s): settled 0 matches, 0 waiting for a result
+matches   26 upcoming, 0 waiting for a result, 0 finished, 0 canceled, 0 to check by hand, 0 without a result
+```
+`status --check 90` exits with 1 unless the worker is alive and both collect and settle have succeeded in the last
+90 minutes (keep it above `--collect-every`). The Docker image uses it as its health check.
+
+Each of these was tried on the real feed: crashing the worker with `kill -9`, killing the supervisor, a mirror
+that refuses connections, one that answers with an HTML page, one that trickles bytes forever, and stopping with
+SIGTERM, also in the built executable.
 
 ## Usage
 
@@ -78,6 +149,7 @@ python3 football.py results --date 2026-12-21      # 90-minute, half-time and co
 python3 football.py collect --full                 # save every match with all its prices (+ halves, corners)
 python3 football.py settle                         # fetch results, settle every saved price
 python3 football.py run                            # keep collecting and settling until stopped
+python3 football.py status                         # is run working? its last collect and settle, match counts
 ```
 
 Options for every command:
@@ -105,6 +177,11 @@ three below, which a person must settle. With `--json` it also gives the return 
 - `unsupported`: a market or sub-game whose meaning isn't verified.
 - `no-data`: the result doesn't publish that scope, e.g. no corner count.
 - `check`: the result has an unusual status that isn't a cancellation.
+
+Results only ever list finished matches, so nothing is settled on a partial score. On 2026-12-22 none of 111
+in-play matches in 42 leagues appeared in the results under its id, while matches that had just finished did, with
+their final score. (A live match can get a new id. A result under another id is used only when it is the single
+result with the same league, kickoff and teams.)
 
 A corner count can be published after the score: one came 5 minutes later. Until then the corner prices are
 `no-data`, and `settle` keeps checking such matches for 3 days. `settle --recheck` also re-fetches every result
