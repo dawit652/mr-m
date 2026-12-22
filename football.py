@@ -315,25 +315,30 @@ def fetch_results(api, matches):
 
 def cmd_settle(api, args):
     db, now = db_open(args.db), int(time.time())
-    rows = db.execute("""SELECT id, league_id, kickoff, status, score, note FROM matches WHERE kickoff < ?
-                         AND (status='pending' OR (? AND kickoff > ?))""",
-                      (now - args.after * 60, int(args.recheck), now - 3 * melbet.DAY)).fetchall()
+    # pending matches; and, from the last 3 days, those still missing data (a corner count
+    # can come after the score) or, with --recheck, every settled one
+    rows = db.execute("""SELECT id, league_id, kickoff, status, score, note, corners FROM matches m
+                         WHERE kickoff < ? AND (status='pending' OR (kickoff > ? AND (? OR EXISTS (
+                           SELECT 1 FROM odds WHERE match_id=m.id AND outcome='no-data'))))""",
+                      (now - args.after * 60, now - 3 * melbet.DAY, int(args.recheck))).fetchall()
     results = fetch_results(api, [r[:3] for r in rows])
     report, corrected = [], []
-    for mid, _, _, old_status, old_score, old_note in rows:
+    for mid, _, _, old_status, old_score, old_note, old_corners in rows:
         r = results.get(mid)
         if not r:
             continue
+        corners = pair(r.score_for("corners")) or None
         if old_status != "pending":
-            if (r.score, r.status or None) == (old_score, old_note):
+            if (r.score, r.status or None, corners) == (old_score, old_note, old_corners):
                 continue
-            corrected.append(f"{mid} {r.home} v {r.away}: {old_score or '-'} {old_note or ''} -> "
-                             f"{r.score} {r.status}".replace("  ", " "))
+            corrected.append(f"{mid} {r.home} v {r.away}: {old_score or '-'} {old_note or ''} corners "
+                             f"{old_corners or '-'} -> {r.score} {r.status} corners {corners or '-'}"
+                             .replace("  ", " "))
         status = "canceled" if r.canceled else "check" if r.status else "finished"
         db.execute("""UPDATE matches SET status=?, score=?, full_time=?, half_time=?, corners=?, note=?,
                       settled_at=? WHERE id=?""",
                    (status, r.score, pair(r.full_time) or None, pair(r.half_time) or None,
-                    pair(r.score_for("corners")) or None, r.status or None, now, mid))
+                    corners, r.status or None, now, mid))
         prices = []
         for scope, grp, typ, line, price, text, market, pick in db.execute(
                 "SELECT scope, grp, type, line, price, price_text, market, pick FROM odds WHERE match_id=?",
@@ -364,8 +369,8 @@ def cmd_settle(api, args):
                     print(f"    {scope:17} {outcome:11} " + ", ".join(picks))
     print(f"\nsettled {len(report) - len(corrected)} matches; {waiting} kicked off over {args.after} min ago "
           f"but have no result yet" + (f" ({stale} of them for over 2 days: check by hand)" if stale else ""))
-    if args.recheck:
-        print(f"rechecked the last 3 days: {len(corrected)} results changed since they were settled"
+    if args.recheck or corrected:
+        print(f"{len(corrected)} settled results changed or gained a corner count since, and were settled again"
               + "".join(f"\n  {c}" for c in corrected))
 
 
@@ -401,7 +406,8 @@ def main():
     s.add_argument("--db", default="football.db")
     s.add_argument("--after", type=int, default=100, help="minutes after kickoff before looking for a result")
     s.add_argument("--recheck", action="store_true",
-                   help="also re-fetch results settled in the last 3 days and re-settle any Melbet corrected")
+                   help="also re-fetch results settled in the last 3 days and re-settle any Melbet corrected "
+                        "or completed (e.g. a corner count published late)")
     args = ap.parse_args()
     api = melbet.Melbet(base=args.base, progress=sys.stderr.isatty())
     globals()[f"cmd_{args.cmd}"](api, args)

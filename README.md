@@ -51,7 +51,9 @@ three below, which a person must settle. With `--json` it also gives the return 
 - `no-data`: the result doesn't publish that scope, e.g. no corner count.
 - `check`: the result has an unusual status that isn't a cancellation.
 
-`settle --recheck` also re-fetches results settled in the last 3 days and re-settles any that Melbet has changed since.
+A corner count can be published after the score: one came 5 minutes later. Until then the corner prices are
+`no-data`, and `settle` keeps checking such matches for 3 days. `settle --recheck` also re-fetches every result
+settled in the last 3 days, and re-settles any that Melbet has changed since.
 
 Real output from 2026-12-22, for in-play prices saved with `collect --live --full` (`…` marks shortened lists):
 ```
