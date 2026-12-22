@@ -1,12 +1,11 @@
 # mr-m: Melbet football feed
 
-Kickoff times, odds, live scores, results and bet settlement for football (sport id `1`) on
-`melbet-0905.com`. Everything comes from the site's public JSON API, checked against the live site
-on 2026-12-22.
+Every football league and match on `melbet-0905.com` (sport id `1`): kickoff times, odds, live scores, results and bet
+settlement. Everything comes from the site's public JSON API, checked against the live site on 2026-12-22.
 
 | File | What it is |
 |---|---|
-| `football.py` | Command-line tool: fixtures, live, odds, results, collect, settle |
+| `football.py` | Command-line tool: leagues, fixtures, live, odds, results, collect, settle |
 | `melbet.py` | Library behind it: API client, parsers, settlement rules |
 | `test_settlement.py` | Settlement tests built on real results (`python3 -m unittest test_settlement`) |
 | `discover.py` | The endpoint probe from the first investigation |
@@ -16,47 +15,89 @@ Needs Python 3.10+ and `requests`.
 ## Usage
 
 ```bash
-python3 football.py fixtures --hours 6             # kickoff (Ethiopia time) + 1X2, main total, BTTS
+python3 football.py leagues                        # every league: pre-match and live match counts
+python3 football.py fixtures                       # every upcoming match: kickoff (Ethiopia time), 1X2, main total, BTTS
+python3 football.py fixtures --hours 6             # only those kicking off in the next 6 hours
 python3 football.py live                           # live: minute, score, half-time, red cards, 1X2
-python3 football.py odds 777091545                 # every market of one match (pre-match or live)
-python3 football.py results --date 2026-12-21      # 90-minute and half-time scores, ET/penalties, cancellations
-python3 football.py collect --hours 24             # save fixtures + prices to football.db
+python3 football.py odds 777091545 --subgames      # every price of one match, plus halves, corners, ...
+python3 football.py results --date 2026-12-21      # 90-minute, half-time and corner scores, ET/penalties, cancellations
+python3 football.py collect --full                 # save every match and every price to football.db
 python3 football.py settle                         # fetch results, settle every saved price
 ```
 
 Options for every command:
 - `--json`: machine-readable output.
-- `--league REGEX`: only leagues whose name matches.
-- `--tz`: display time zone (default `Africa/Addis_Ababa`).
-- `--all`: include formats that aren't real football (see below).
+- `--league REGEX`: only leagues whose name matches. It also limits what is fetched, so it is much faster.
+- `--real-only`: leave out simulated and special-bet formats (see below).
+- `--tz`: display time zone (default `Africa/Addis_Ababa`). Kickoff times are also given in UTC in `--json`.
 
-`collect --full` saves every market instead of only the main ones, at the cost of one extra request per match.
+`collect` options:
+- `--hours N`: only matches kicking off within N hours.
+- `--full`: every price of the match plus its halves and corners sub-games, instead of only the main prices. That
+  is about 6 requests a match (20 La Liga matches: 31,378 prices in 27 seconds). Sub-games that can't be settled
+  (players' stats, cards, ...) are left out; `odds ID --subgames` shows them.
+- `--live`: save in-play matches and their current prices instead of pre-match ones.
 
-To keep prices and settlements current, run `collect` every few minutes and `settle` every 15 minutes:
+To keep prices and settlements current, run `collect` regularly and `settle` every 15 minutes:
 ```bash
 */10 * * * * cd /path/to/mr-m && python3 football.py collect --hours 48
 */15 * * * * cd /path/to/mr-m && python3 football.py settle
+0 6 * * *    cd /path/to/mr-m && python3 football.py settle --recheck
 ```
 
-`settle` writes an outcome on every saved price: `won`, `lost`, `void`, `half-won`, `half-lost` or
-`unsupported`. With `--json` it also gives the return per unit staked.
+`settle` writes an outcome on every saved price: `won`, `lost`, `void`, `half-won`, `half-lost`, or one of the
+three below, which a person must settle. With `--json` it also gives the return per unit staked.
+- `unsupported`: a market or sub-game whose meaning isn't verified.
+- `no-data`: the result doesn't publish that scope, e.g. no corner count.
+- `check`: the result has an unusual status that isn't a cancellation.
+
+`settle --recheck` also re-fetches results settled in the last 3 days and re-settles any that Melbet has changed since.
 
 ```
-781557732  Chelsea 0:2 Aston Villa (HT 0:2)  |  England. Premier League
-    won         1X2 2 @ 5.2, Handicap Away -1.5 @ 9, Double chance X2 @ 2.2, Total Under 2.5 @ 2, Correct score 0:2 @ 21
-    void        Handicap Away -2 @ 7
-    half-lost   Total Over 2.25 @ 1.7
-    lost        1X2 1 @ 1.62, 1X2 X @ 4.1, Total Over 2.5 @ 1.8, Both teams to score Yes @ 1.75
+781557732  Chelsea 0:2 Aston Villa (HT 0:2, corners 8:0)  |  England. Premier League
+    match             won         1X2 2 @ 5.2, Handicap Away -1.5 @ 9, Asian handicap Away -1.75 @ 7.3, ...
+    match             void        Handicap Away -2 @ 7
+    match             half-lost   Total Over 2.25 @ 1.7
+    match             lost        1X2 1 @ 1.62, 1X2 X @ 4.1, Total Over 2.5 @ 1.8, Both teams to score Yes @ 1.75
+    corners           won         1X2 1 @ 1.45, Total Over 9.5 @ 1.9, ...
+    players' stats    unsupported G...
 ```
 
-### Real football only, by default
+### Every match, nothing left out
 
-Sport `1` also carries simulated and special-bet games. Without `--all`, leagues and teams are dropped
-by name when they match any of these:
+The match list endpoint returns **at most 50 games** per request, so the tool asks league by league, and for each
+league it combines two sources:
+1. the price list (`Get1x2_VZip`), which has the main prices but stops at 50 games;
+2. the full listing (`GetChampZip`), which has every game but no prices.
+
+Games only in the listing get their prices one by one (`GetGameZip`). Both sources are needed: the biggest league had
+108 games and the price list stopped at 50. In another case the price list carried a game the listing didn't.
+
+After `fixtures`, `live` and `collect` a coverage line on stderr compares the games fetched with Melbet's own
+per-league counts (`GC`). Those counts lag behind games being added or kicking off, so a few leagues usually differ
+by a game or two. The tool always reports the games themselves, never the counts.
+
+A full pre-match scan on 2026-12-22 found **1,812 matches in 175 leagues** in 4.5 minutes; `live` had 67 matches in
+40 leagues and took 33 seconds. Neither hit Melbet's rate limit (see "Rules the API enforces").
+
+### Prices are exactly what the site shows
+
+- Each price is the feed's `C` with its display text `CV`. They were equal on all 58,652 prices checked, and the
+  tool shows and stores the text.
+- Suspended prices (`B: true`) are left out.
+- `odds` and `collect --full` get every price of a match. The site's own `countevents=250` cut an EPL match to 256 of
+  its 1,192 prices, so the tool asks for the feed's own price count `EC` plus 50, and asks again if a response is
+  still cut short. For 20 La Liga matches the prices saved equalled `EC` minus the suspended ones, every time.
+- In the list feed, 20 of 20 prices matched the same match's full market list.
+
+### Real football only, with --real-only
+
+Sport `1` also carries simulated and special-bet games, all included by default. With `--real-only`, leagues and
+teams are dropped by name when they match any of these:
 - **Short formats:** Short Football 2x2 to 5x5, Subsoccer, Student League, Volta.
 - **eSports and virtual:** FC 26 / FIFA eSports, Esoccer, Virtual eComp, SRL.
-- **Special bets:** "Alternative Matches", "Statistics Round", "Team vs Player", combined "Home v Away" games,
-  "Team A/Team B" games, teams such as "Toronto+".
+- **Special bets:** "Alternative Matches", "Statistics Round", "Team vs Player", "Enhanced Daily Specials",
+  combined "Home v Away" games, "Team A/Team B" games, teams such as "Toronto+".
 
 This is a name-based filter (`SPECIAL` in `football.py`), so check it when new leagues appear.
 
@@ -72,32 +113,38 @@ Site parameters: `country=213` (Ethiopia), `partner=8` / `ref=8`, `gr=882`, `lng
   - **LineFeed:** `gr` goes last.
   - **LiveFeed:** `gr` goes right after `lng`.
   - **Results API and `main-line-feed`:** alphabetical order.
-- **At most 50 games per request.** `count` above 50 is ignored, and several leagues in one `champs=` gets 406. To get
-  everything, list the leagues and ask for each one (`melbet.Melbet.matches` does this whenever a request comes back full).
-  Pre-match has about 175 football leagues and 1,800 games; live has about 50 games at once.
+- **At most 50 games per list request.** `count` above 50 is ignored. Several leagues in one `champs=` gets 406,
+  and so does `skip=`. Use `GetChampZip` for a league's complete list.
+- **`countevents`** caps the prices in `GetGameZip`. Ask for the match's `EC` (+ a margin): see the rate limit.
 - **`tf=<minutes>`** limits pre-match to games kicking off within that time, both in the match list and in the
-  league list (put it right after `lng`).
+  league list (put it right after `lng`). The league list's `GC` counts are not limited by it.
 - **Results windows** must last exactly 1 or 2 days (`dateTo - dateFrom` = 86400 or 172800) and start on a whole
   hour (`dateFrom % 3600 == 0`). Otherwise the API answers 400. Ethiopia midnight (21:00 UTC) works, and the end
   can be in the future.
+- **Rate limit:** HTTP 429 (empty body, no `Retry-After`). Asking for thousands of prices counts heavily: with
+  `countevents=10000`, ten match pages in 4.5 seconds were enough, and a block could last over two minutes. Asking for
+  `EC + 50`, 33 pages in 14 seconds went through. List requests at about 2.5 a second never hit it. On 429 the tool
+  waits (up to 2 minutes in all) and slows down.
 
 ### Pre-match (LineFeed)
 
 | What | URL |
 |---|---|
 | Leagues (+ game count `GC`) | `LineFeed/GetChampsZip?sport=1&lng=en&tf=1440&country=213&partner=8&gr=882` (`tf` optional) |
-| Matches + main odds | `LineFeed/Get1x2_VZip?sports=1&count=50&lng=en&tf=1440&mode=4&country=213&partner=8&getEmpty=true&gr=882` |
-| Matches in one league | `LineFeed/Get1x2_VZip?champs=<LI>&count=50&lng=en&mode=4&country=213&partner=8&getEmpty=true&gr=882` |
-| Every market of one match | `LineFeed/GetGameZip?id=<I>&lng=en&isSubGames=true&GroupEvents=true&countevents=250&grMode=4&partner=8&topGroups=&country=213&marketType=1&gr=882` |
+| Matches + main odds (max 50) | `LineFeed/Get1x2_VZip?sports=1&count=50&lng=en&tf=1440&mode=4&country=213&partner=8&getEmpty=true&gr=882` |
+| One league + main odds (max 50) | `LineFeed/Get1x2_VZip?champs=<LI>&count=50&lng=en&mode=4&country=213&partner=8&getEmpty=true&gr=882` |
+| Every game of one league, no odds | `LineFeed/GetChampZip?champ=<LI>&lng=en&country=213&partner=8&gr=882` (games in `Value.G`) |
+| Every price of one match | `LineFeed/GetGameZip?id=<I>&lng=en&isSubGames=true&GroupEvents=true&countevents=10000&grMode=4&partner=8&topGroups=&country=213&marketType=1&gr=882` |
 
 ### Live (LiveFeed)
 
 | What | URL |
 |---|---|
 | Live leagues | `LiveFeed/GetChampsZip?sport=1&lng=en&gr=882&country=213&partner=8` |
-| Live matches + score + odds | `LiveFeed/Get1x2_VZip?sports=1&count=50&lng=en&gr=882&mode=4&country=213&partner=8&getEmpty=true&noFilterBlockEvent=true` |
+| Live matches + score + odds (max 50) | `LiveFeed/Get1x2_VZip?sports=1&count=50&lng=en&gr=882&mode=4&country=213&partner=8&getEmpty=true&noFilterBlockEvent=true` |
 | One live league | same, with `champs=<LI>` in place of `sports=1` |
-| Every market of one live match | `LiveFeed/GetGameZip?id=<I>&lng=en&isSubGames=true&GroupEvents=true&countevents=250&grMode=4&partner=8&topGroups=&country=213&marketType=1&gr=882` |
+| Every game of one live league | `LiveFeed/GetChampZip?champ=<LI>&lng=en&country=213&partner=8&gr=882` |
+| Every price of one live match | `LiveFeed/GetGameZip?id=<I>&…` (same parameters as pre-match) |
 
 ### Results
 
@@ -108,7 +155,7 @@ Site parameters: `country=213` (Ethiopia), `partner=8` / `ref=8`, `gr=882`, `lng
 | Finished games of one league | `result/web/api/v3/games?champId=<id>&country=213&dateFrom=…&dateTo=…&fcountry=213&gr=882&lng=en&ref=8` |
 
 Each request takes one `champId` (`champIds=` or `sportId=` alone gets 400). A busy day has
-about 160 leagues and 2,900 games, most of them simulated; only a few hundred are real football.
+about 160 leagues and 2,900 games, most of them simulated.
 
 ### Newer feed (main-line-feed/v1)
 
@@ -130,9 +177,10 @@ teams and kickoff (`S` = `dateStart`), and in 20 of 20 checks `LI` equalled `cha
 | `S` | **kickoff**, unix seconds UTC |
 | `LI`, `L` | league id, league name |
 | `O1`, `O2` | home and away team |
-| `E` | main odds: `{G, T, C, P}` = market group, outcome type, **price**, line. `B: true` = suspended |
-| `GE` | GetGameZip: every market, `[{G, E: [[{T, C, P}, …], …]}]` |
-| `SG` | GetGameZip: sub-games with their own ids (`CI`): 1st half, 2nd half, corners, … |
+| `E` | main odds: `{G, T, C, CV, P}` = market group, outcome type, **price**, price as displayed, line. `B: true` = suspended |
+| `EC` | how many prices Melbet has for the match (suspended ones included) |
+| `GE` | GetGameZip: every market, `[{G, E: [[{T, C, CV, P}, …], …]}]` |
+| `SG` | GetGameZip: sub-games (1st half, 2nd half, corners, …), `TG` = stat, `PN` = period. Pre-match: fetch by `CI`; live: by `I` |
 | `WP` | the bookmaker's win probabilities `{P1, PX, P2}` |
 
 ### Live score (`SC`, LiveFeed only)
@@ -177,19 +225,36 @@ Each code was checked against real odds.
 | 19 | Both teams to score | 180 / 181 | yes / no | yes rises with the over-2.5 price (correlation 0.55 over 25 matches) |
 | 14 | Total even/odd | 182 / 183 | even / odd | even was the favourite in 9 of 9 matches, as a Poisson model predicts |
 | 136 | Correct score | 731 | `P` = home + away/1000 | `0.001` = 0:1 was the shortest price for an away favourite |
+| 99 | Asian total | 3827 / 3828 | over / under `P` (quarter lines) | 623 of 624 quarter-line prices lie between the neighbouring G17 lines' prices (20 matches) |
+| 2854 | Asian handicap | 3829 / 3830 | home / away, `P` added to that team | same check against G2 and 1X2/double chance |
 
-Other groups (e.g. 20, 864, and T 3827-3830 in the list feed) are shown as raw codes and not settled.
+Every other group or pick (about 80% of a big match's prices, e.g. G20, G864, and T 11273/11274 inside G19) is
+shown and stored with its raw codes and settled as `unsupported`.
+
+**Sub-games** use the same codes, applied to their own score:
+
+| Scope | Sub-game (`TG`, `PN`) | Settles on |
+|---|---|---|
+| `match` | the match | first two periods of `score` |
+| `1st half`, `2nd half` | `""`, "1st half" / "2nd half" | first / second period of `score` |
+| `corners` | "Corners", `""` | first two periods of the result's Corners `subGame` |
+| `corners 1st half`, `corners 2nd half` | "Corners", "1st half" / "2nd half" | first / second period of Corners |
+
+The corners sub-game's prices fit corner counts: its draw was 7.9, its totals ran from 5.5 to 12.5. Other sub-games
+(yellow cards, players' stats, quick events, accumulator outcomes, …) are stored and settled as `unsupported`.
 
 ## Settlement rules (`melbet.settle`)
 
 - **90 minutes.** Bets settle on regular time plus stoppage time, which is the sum of the first two periods.
   Extra time and penalties don't count.
-- **Cancellations.** Any non-empty `status` ("Match canceled") voids every bet.
+- **Cancellations.** A `status` containing "cancel" ("Match canceled") voids every bet. Any other status gives `check`.
 - **Whole lines** (handicap 0, ±1, total 2, …) are void (stake returned) on an exact tie. **Half lines** can't tie.
 - **Quarter lines** (±0.25, 2.25, …) split the stake over the two neighbouring lines, giving `half-won` or `half-lost`.
+- **In-play prices** settle on the whole match, goals before the bet included. Checked on live lines: at 1:0 in
+  the 61st minute, Over 1.5 cost 1.315 and Home -1 cost 1.64. If the bet counted only goals after it, those prices
+  would be about 2.8 and 7.
 - **Returns per unit staked:** won = price, half-won = (price + 1) / 2, void = 1, half-lost = 0.5, lost = 0.
 
 Not handled:
-- Markets on sub-games (1st half, corners): their ids work with `odds`, but `settle` only covers the main match.
-- Corrections that Melbet makes after a result is published: a settled match is not re-checked.
-- Melbet's house rules for rare cases, such as abandoned or awarded matches.
+- Markets and sub-games whose codes aren't verified (above): they are flagged, never guessed.
+- Melbet's house rules for rare cases, such as abandoned or awarded matches: these come out as `check`.
