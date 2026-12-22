@@ -26,11 +26,14 @@ jobs:
   test:
     name: test (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python: ["3.10", "3.13"]
+        exclude:                     # macOS runners are scarce: 3.10 is covered on the other two
+          - { os: macos-latest, python: "3.10" }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -47,6 +50,7 @@ jobs:
     name: executable (${{ matrix.name }})
     needs: test
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -77,6 +81,7 @@ jobs:
     name: server image
     needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - run: docker build -t mr-m .
@@ -102,6 +107,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [executables, docker]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:

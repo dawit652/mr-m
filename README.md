@@ -62,7 +62,8 @@ Without Docker, on Linux with systemd: the steps are at the top of `deploy/melbe
 
 Push a tag from a clone (`git tag v1.1.0 && git push origin v1.1.0`), or on GitHub: *Releases*, *Draft a new
 release*, a new tag such as `v1.1.0` on `main`, *Publish release*. Either way the build attaches the three
-executables to the release, about 10 minutes later.
+executables to the release, about 10 minutes later. If GitHub cancels a job because no runner was free (it happens
+with macOS), open the run on the *Actions* tab and choose *Re-run failed jobs*.
 
 ### What `run` does
 
