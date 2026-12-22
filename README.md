@@ -23,7 +23,8 @@ settlement. Everything comes from the site's public JSON API, checked against th
 **Without Python.** Download the executable for your system from the latest successful
 [build](https://github.com/dawit652/mr-m/actions/workflows/build.yml): open the run, then *Artifacts* at the bottom
 (signed in to GitHub). Once a release is published, it is also on the
-[Releases](https://github.com/dawit652/mr-m/releases) page.
+[Releases](https://github.com/dawit652/mr-m/releases) page: there it isn't zipped, and its name includes the system,
+e.g. `melbet-football-windows-x64.exe`.
 - **Windows** (`melbet-football-windows-x64`): unzip it and run `.\melbet-football.exe fixtures` in PowerShell in that
   folder. SmartScreen may warn about an unknown publisher: *More info*, then *Run anyway*.
 - **macOS**, Apple silicon (`melbet-football-macos-arm64`):
@@ -61,9 +62,12 @@ Without Docker, on Linux with systemd: the steps are at the top of `deploy/melbe
 ### Publishing a release
 
 Push a tag from a clone (`git tag v1.1.0 && git push origin v1.1.0`), or on GitHub: *Releases*, *Draft a new
-release*, a new tag such as `v1.1.0` on `main`, *Publish release*. Either way the build attaches the three
-executables to the release, about 10 minutes later. If GitHub cancels a job because no runner was free (it happens
-with macOS), open the run on the *Actions* tab and choose *Re-run failed jobs*.
+release*, a new tag such as `v1.1.0` on `main`, *Publish release*. Either way the build attaches the Windows and Linux
+executables to the release, about 10 minutes later.
+
+The macOS executable follows once it is built. GitHub is often short of macOS machines and then cancels that job, which
+marks the whole build as failed although the release is complete without it. To add it later (within 30 days), open the
+build on the *Actions* tab and choose *Re-run failed jobs*.
 
 ### What `run` does
 

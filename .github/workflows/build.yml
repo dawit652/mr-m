@@ -30,10 +30,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]          # macOS: see the macos job
         python: ["3.10", "3.13"]
-        exclude:                     # macOS runners are scarce: 3.10 is covered on the other two
-          - { os: macos-latest, python: "3.10" }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -46,9 +44,6 @@ jobs:
         continue-on-error: true
         run: melbet-football leagues --league 'England. Premier League$'
 
-  # The builds run alongside the tests, so that one platform without a free runner (it
-  # happens with macOS) holds up neither the others' executables nor the image. A release
-  # needs every job to pass.
   executables:
     name: executable (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -58,7 +53,6 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, name: windows-x64, file: melbet-football.exe }
-          - { os: macos-latest, name: macos-arm64, file: melbet-football }
           - { os: ubuntu-22.04, name: linux-x64, file: melbet-football }
     steps:
       - uses: actions/checkout@v7
@@ -79,6 +73,33 @@ jobs:
           name: melbet-football-${{ matrix.name }}
           path: dist/${{ matrix.file }}
 
+  # macOS on its own, tests and executable in one job: GitHub is often short of macOS machines
+  # and then cancels the job. A release doesn't wait for it: release-macos adds the program once
+  # it is built, also after "Re-run failed jobs".
+  macos:
+    name: test and executable (macos-arm64)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install . pyinstaller
+      - run: python -m unittest discover -v
+      - run: pyinstaller --onefile --name melbet-football --collect-data tzdata football.py
+      - run: dist/melbet-football --version
+      - run: dist/melbet-football settle --db test.db
+      - name: "`run` starts its worker, and stops cleanly"
+        run: python .github/smoke_run.py dist/melbet-football
+      - name: Live check against Melbet (informational)
+        continue-on-error: true
+        run: dist/melbet-football leagues --league 'England. Premier League$'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: melbet-football-macos-arm64
+          path: dist/melbet-football
+
   docker:
     name: server image
     runs-on: ubuntu-latest
@@ -91,14 +112,15 @@ jobs:
       - name: "`run` in the container: the worker comes up, the health check passes, docker stop is clean"
         run: |
           docker run -d --name smoke mr-m run --league '^no such league$'
-          for i in $(seq 30); do
+          # grep reads to the end (no -q): stopping early would break the pipe and fail the step
+          for _ in $(seq 30); do
             sleep 2
-            docker exec smoke melbet-football status --json | grep -q '"alive": [0-9]' && break
+            docker exec smoke melbet-football status --json | grep '"alive": [0-9]' > /dev/null && break
           done
           docker exec smoke melbet-football status
           docker stop -t 60 smoke
           docker logs smoke 2>&1 | tail -5
-          docker logs smoke 2>&1 | grep -q '\] stopped'
+          docker logs smoke 2>&1 | grep '\] stopped' > /dev/null
           test "$(docker inspect -f '{{.State.ExitCode}}' smoke)" = 0
       - name: Live check against Melbet (informational)
         continue-on-error: true
@@ -119,7 +141,6 @@ jobs:
         run: |
           mkdir release
           cp artifacts/melbet-football-windows-x64/melbet-football.exe release/melbet-football-windows-x64.exe
-          cp artifacts/melbet-football-macos-arm64/melbet-football release/melbet-football-macos-arm64
           cp artifacts/melbet-football-linux-x64/melbet-football release/melbet-football-linux-x64
       - name: Publish the release, or add the files to the one made on GitHub's Releases page
         run: |
@@ -128,5 +149,25 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
           fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  release-macos:
+    name: add the macOS program to the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: melbet-football-macos-arm64
+          path: macos
+      - name: Add it, named by platform
+        run: |
+          mv macos/melbet-football melbet-football-macos-arm64
+          gh release upload "$GITHUB_REF_NAME" melbet-football-macos-arm64 --repo "$GITHUB_REPOSITORY" --clobber
         env:
           GH_TOKEN: ${{ github.token }}
