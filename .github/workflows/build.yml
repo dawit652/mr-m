@@ -1,0 +1,104 @@
+# Tests on Windows, macOS and Linux, builds a standalone executable for each (no Python
+# needed to run it) and the server image. Pushing a tag such as v1.0.0 also publishes the
+# executables as a GitHub release.
+name: build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install .
+      - run: python -m unittest test_settlement -v
+      - run: melbet-football --version
+      - name: Live check against Melbet (informational; the site may refuse this runner's network)
+        continue-on-error: true
+        run: melbet-football leagues --league 'England. Premier League$'
+
+  executables:
+    name: executable (${{ matrix.name }})
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows-x64, file: melbet-football.exe }
+          - { os: macos-latest, name: macos-arm64, file: melbet-football }
+          - { os: ubuntu-22.04, name: linux-x64, file: melbet-football }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install . pyinstaller
+      - run: pyinstaller --onefile --name melbet-football --collect-data tzdata football.py
+      - run: dist/${{ matrix.file }} --version
+      - run: dist/${{ matrix.file }} settle --db test.db
+      - name: Live check against Melbet (informational)
+        continue-on-error: true
+        run: dist/${{ matrix.file }} leagues --league 'England. Premier League$'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: melbet-football-${{ matrix.name }}
+          path: dist/${{ matrix.file }}
+
+  docker:
+    name: server image
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t mr-m .
+      - run: docker run --rm mr-m --version
+      - run: docker run --rm mr-m settle
+      - name: Live check against Melbet (informational)
+        continue-on-error: true
+        run: docker run --rm mr-m leagues --league 'England. Premier League$'
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [executables, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Name the files by platform
+        run: |
+          mkdir release
+          cp artifacts/melbet-football-windows-x64/melbet-football.exe release/melbet-football-windows-x64.exe
+          cp artifacts/melbet-football-macos-arm64/melbet-football release/melbet-football-macos-arm64
+          cp artifacts/melbet-football-linux-x64/melbet-football release/melbet-football-linux-x64
+      - run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

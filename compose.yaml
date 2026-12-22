@@ -1,0 +1,19 @@
+# On the server, in this folder:
+#   docker compose up -d --build                           start; restarts with the server
+#   docker compose logs -f                                 follow the log
+#   docker compose exec melbet melbet-football fixtures    any other command, same database
+#   git pull && docker compose up -d --build               update
+services:
+  melbet:
+    build: .
+    image: mr-m:latest
+    restart: unless-stopped
+    command: ["run"]                 # e.g. ["run", "--full", "--hours", "48", "--collect-every", "10"]
+    environment:
+      MELBET_TZ: Africa/Addis_Ababa
+      # MELBET_BASE: https://melbet-0905.com     # if Melbet moves to another mirror
+    volumes:
+      - data:/data                   # football.db lives here and survives updates
+
+volumes:
+  data:

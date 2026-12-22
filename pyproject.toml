@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mr-m"
+dynamic = ["version"]
+description = "Melbet football: every league and match, kickoff times, odds, live scores, results and settlement"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.28",
+    "tzdata",            # time zones on Windows, which has no tz database of its own
+]
+
+[project.scripts]
+melbet-football = "football:main"
+
+[tool.setuptools]
+py-modules = ["melbet", "football"]
+
+[tool.setuptools.dynamic]
+version = { attr = "melbet.__version__" }

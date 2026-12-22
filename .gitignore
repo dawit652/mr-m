@@ -2,3 +2,7 @@ samples/
 ENDPOINTS.md
 __pycache__/
 *.db
+build/
+dist/
+*.spec
+*.egg-info/

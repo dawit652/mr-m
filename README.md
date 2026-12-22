@@ -5,12 +5,66 @@ settlement. Everything comes from the site's public JSON API, checked against th
 
 | File | What it is |
 |---|---|
-| `football.py` | Command-line tool: leagues, fixtures, live, odds, results, collect, settle |
+| `football.py` | Command-line tool: leagues, fixtures, live, odds, results, collect, settle, run |
 | `melbet.py` | Library behind it: API client, parsers, settlement rules |
 | `test_settlement.py` | Settlement tests built on real results (`python3 -m unittest test_settlement`) |
 | `discover.py` | The endpoint probe from the first investigation |
+| `pyproject.toml` | Makes it installable as the `melbet-football` command: `pip install .` |
+| `Dockerfile`, `compose.yaml` | The server image: `docker compose up -d --build` |
+| `deploy/melbet-football.service` | The same as a systemd service, for a Linux server without Docker |
+| `.github/workflows/build.yml` | Tests on Windows, macOS and Linux and builds the executables and the image |
 
-Needs Python 3.10+ and `requests`.
+## Install
+
+### On your PC: Windows, macOS or Linux
+
+**Without Python.** Download the executable for your system from the latest successful
+[build](https://github.com/dawit652/mr-m/actions/workflows/build.yml): open the run, then *Artifacts* at the bottom
+(signed in to GitHub). Once a release is published, it is also on the
+[Releases](https://github.com/dawit652/mr-m/releases) page.
+- **Windows** (`melbet-football-windows-x64`): unzip it and run `.\melbet-football.exe fixtures` in PowerShell in that
+  folder. SmartScreen may warn about an unknown publisher: *More info*, then *Run anyway*.
+- **macOS**, Apple silicon (`melbet-football-macos-arm64`):
+  `chmod +x melbet-football && xattr -d com.apple.quarantine melbet-football`, then `./melbet-football fixtures`.
+- **Linux** x64, glibc 2.35 or newer (Ubuntu 22.04, Debian 12 or later) (`melbet-football-linux-x64`):
+  `chmod +x melbet-football`, then `./melbet-football fixtures`.
+
+**With Python 3.10 or newer:**
+```bash
+pip install git+https://github.com/dawit652/mr-m
+```
+This installs the `melbet-football` command. Every command below works the same with `melbet-football` in place of
+`python3 football.py`.
+
+To keep collecting and settling while the PC is on, run `melbet-football run`, and stop it with Ctrl+C. To start it
+automatically on Windows, use Task Scheduler: *Create Basic Task*, trigger *When I log on*, action *Start a program*
+with the executable and the arguments `run --db C:\Users\<you>\melbet\football.db`.
+
+### On a server
+
+With Docker, from a clone of this repository:
+```bash
+git clone https://github.com/dawit652/mr-m && cd mr-m
+docker compose up -d --build
+```
+It restarts with the server and keeps its database in the `data` volume across updates. Follow the log with
+`docker compose logs -f`. Run any other command against the same database with
+`docker compose exec melbet melbet-football fixtures --hours 6`. Update with `git pull && docker compose up -d --build`.
+
+Without Docker, on Linux with systemd: the steps are at the top of `deploy/melbet-football.service`.
+
+### What `run` does
+
+`run` keeps the database current until it is stopped:
+- every 15 minutes it collects every upcoming match and its main prices (`--collect-every`, `--hours`);
+- every 15 minutes it settles what has finished (`--settle-every`);
+- once a day it rechecks the last 3 days of results.
+
+Errors such as the network going down are logged and retried next time. `--full` also collects every market and the
+halves and corners: about 6 requests a match, so start with `--hours 24`. The settings can also come from the
+environment: `MELBET_DB` (database file), `MELBET_TZ` (time zone) and `MELBET_BASE` (site mirror, if Melbet moves).
+
+The PC or server must be able to reach `melbet-0905.com`.
 
 ## Usage
 
@@ -23,6 +77,7 @@ python3 football.py odds 777091545 --subgames      # every price of one match, p
 python3 football.py results --date 2026-12-21      # 90-minute, half-time and corner scores, ET/penalties, cancellations
 python3 football.py collect --full                 # save every match with all its prices (+ halves, corners)
 python3 football.py settle                         # fetch results, settle every saved price
+python3 football.py run                            # keep collecting and settling until stopped
 ```
 
 Options for every command:
@@ -38,7 +93,7 @@ Options for every command:
   (players' stats, cards, ...) are left out; `odds ID --subgames` shows them.
 - `--live`: save in-play matches and their current prices instead of pre-match ones.
 
-To keep prices and settlements current, run `collect` regularly and `settle` every 15 minutes:
+To keep prices and settlements current, use `run` (above), or schedule the commands yourself, e.g. with cron:
 ```bash
 */10 * * * * cd /path/to/mr-m && python3 football.py collect --hours 48
 */15 * * * * cd /path/to/mr-m && python3 football.py settle

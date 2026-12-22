@@ -9,6 +9,7 @@ results and settlement.
   python3 football.py results --date 2026-12-21   finished matches: 90 min, half-time, corners
   python3 football.py collect --full              save every match and price to football.db
   python3 football.py settle                      fetch results and settle the saved prices
+  python3 football.py run                         keep collecting and settling until stopped
 
 Everything Melbet lists is included; --real-only leaves out simulated and
 special-bet formats. --json prints machine-readable output. Times are shown in
@@ -16,6 +17,7 @@ special-bet formats. --json prints machine-readable output. Times are shown in
 """
 import argparse
 import json
+import os
 import re
 import signal
 import sqlite3
@@ -244,7 +246,8 @@ CREATE TABLE IF NOT EXISTS odds (
 
 
 def db_open(path):
-    db = sqlite3.connect(path)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    db = sqlite3.connect(path, timeout=60)     # another command may be writing
     cols = {r[1] for r in db.execute("PRAGMA table_info(odds)")}
     if cols and "scope" not in cols:
         sys.exit(f"{path} was made by an older version of this tool: move it away or use --db")
@@ -296,7 +299,7 @@ def cmd_collect(api, args):
         print(f"{len(failed)} matches were saved without some of their markets: Melbet kept refusing "
               f"(rate limit). Run collect again to fill them in:\n  " + "\n  ".join(failed[:20]),
               file=sys.stderr)
-        sys.exit(1)
+        return 1
 
 
 def fetch_results(api, matches):
@@ -375,6 +378,8 @@ def cmd_settle(api, args):
         head = f"{r.home} {pair(r.full_time)} {r.away}" + (f" ({', '.join(extra)})" if extra else "")
         print(f"{mid}  {head}  |  {r.league}" + (f"  |  {r.status}" if r.status else "")
               + (f"  |  result id {r.id}" if r.id != mid else ""))
+        if getattr(args, "brief", False):
+            continue
         for scope in dict.fromkeys(x["scope"] for x in prices):
             for outcome in ("won", "half-won", "void", "half-lost", "lost", "check", "no-data", "unsupported"):
                 picks = [f"{x['market']} {x['pick']} @ {x['price_text'] or x['price']}"
@@ -388,16 +393,66 @@ def cmd_settle(api, args):
               + "".join(f"\n  {c}" for c in corrected))
 
 
+def cmd_run(api, args):
+    """Keep the database current until stopped: collect and settle on a schedule,
+    and recheck the last 3 days' results once a day. Errors are logged, not fatal."""
+    def log(msg):
+        print(f"[{datetime.now(args.tz):%Y-%m-%d %H:%M:%S %Z}] {msg}", flush=True)
+
+    base = dict(vars(args), json=False, live=False)
+    jobs = [  # name, seconds between runs, command, its arguments, next run
+        ["collect", args.collect_every * 60, cmd_collect, argparse.Namespace(**base), 0.0],
+        ["settle", args.settle_every * 60, cmd_settle, argparse.Namespace(**base, recheck=False, brief=True), 0.0],
+        ["recheck", 24 * 3600, cmd_settle, argparse.Namespace(**base, recheck=True, brief=True), time.time() + 3600],
+    ]
+    def stop(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)       # docker stop, systemctl stop: same as Ctrl+C
+    span = f"kicking off within {args.hours:g} h" if args.hours else "upcoming"
+    log(f"running: collect every {args.collect_every:g} min ({span} matches{', every market' if args.full else ''}), "
+        f"settle every {args.settle_every:g} min, recheck daily; database {os.path.abspath(args.db)}. "
+        f"Stop with Ctrl+C.")
+    try:
+        while True:
+            for job in jobs:
+                if time.time() < job[4]:
+                    continue
+                name, every, command, job_args, _ = job
+                start = time.time()
+                job[4] = start + every
+                log(f"{name} started")
+                try:
+                    code = command(api, job_args)
+                    log(f"{name} done in {time.time() - start:.0f} s" + (" (with problems, see above)" if code else ""))
+                except Exception as e:        # network down, Melbet changed something, ...
+                    log(f"{name} failed: {type(e).__name__}: {e}")
+            time.sleep(max(1.0, min(job[4] for job in jobs) - time.time()))
+    except KeyboardInterrupt:
+        pass
+    log("stopped")
+
+
 def main():
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # quiet exit when piped to head
+    if hasattr(signal, "SIGPIPE"):                  # not on Windows
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # quiet exit when piped to head
+    for stream in (sys.stdout, sys.stderr):         # team names are not all ASCII
+        if not stream.isatty():
+            stream.reconfigure(encoding="utf-8")
+        stream.reconfigure(errors="replace")
+    env = os.environ.get
+    db = env("MELBET_DB", "football.db")
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--base", default=melbet.BASE, help="site mirror (default %(default)s)")
-    common.add_argument("--tz", default="Africa/Addis_Ababa", type=ZoneInfo, help="display time zone")
+    common.add_argument("--base", default=env("MELBET_BASE", melbet.BASE),
+                        help="site mirror (default %(default)s, or $MELBET_BASE)")
+    common.add_argument("--tz", default=env("MELBET_TZ", "Africa/Addis_Ababa"), type=ZoneInfo,
+                        help="display time zone (default %(default)s, or $MELBET_TZ)")
     common.add_argument("--json", action="store_true", help="print JSON")
     common.add_argument("--real-only", action="store_true",
                         help="leave out Short Football, eSports, virtual and special-bet formats")
     common.add_argument("--league", help="only leagues matching this regex")
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(prog="melbet-football", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"%(prog)s {melbet.__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     add = lambda name, help_: sub.add_parser(name, parents=[common], help=help_)
     add("leagues", "every football league, pre-match and live, with match counts")
@@ -415,16 +470,23 @@ def main():
     s.add_argument("--live", action="store_true", help="save in-play matches and prices instead")
     s.add_argument("--full", action="store_true",
                    help="every market, plus the halves and corners sub-games (about 6 requests a match)")
-    s.add_argument("--db", default="football.db")
+    s.add_argument("--db", default=db, help="SQLite file (default %(default)s, or $MELBET_DB)")
     s = add("settle", "fetch results and settle the saved prices")
-    s.add_argument("--db", default="football.db")
+    s.add_argument("--db", default=db, help="SQLite file (default %(default)s, or $MELBET_DB)")
     s.add_argument("--after", type=int, default=100, help="minutes after kickoff before looking for a result")
     s.add_argument("--recheck", action="store_true",
                    help="also re-fetch results settled in the last 3 days and re-settle any Melbet corrected "
                         "or completed (e.g. a corner count published late)")
+    s = add("run", "keep collecting and settling on a schedule until stopped (for a server or an always-on PC)")
+    s.add_argument("--db", default=db, help="SQLite file (default %(default)s, or $MELBET_DB)")
+    s.add_argument("--collect-every", type=float, default=15, metavar="MIN", help="minutes (default 15)")
+    s.add_argument("--settle-every", type=float, default=15, metavar="MIN", help="minutes (default 15)")
+    s.add_argument("--hours", type=float, help="collect only matches kicking off within this many hours")
+    s.add_argument("--full", action="store_true", help="collect every market, plus halves and corners")
+    s.add_argument("--after", type=int, default=100, help="minutes after kickoff before looking for a result")
     args = ap.parse_args()
     api = melbet.Melbet(base=args.base, progress=sys.stderr.isatty())
-    globals()[f"cmd_{args.cmd}"](api, args)
+    sys.exit(globals()[f"cmd_{args.cmd}"](api, args) or 0)
 
 
 if __name__ == "__main__":
